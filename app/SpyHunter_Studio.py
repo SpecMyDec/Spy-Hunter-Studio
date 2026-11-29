@@ -43,6 +43,17 @@ def _smoke_test(win):
         if info.startswith('booted'):
             ok = True
             break
+    # the libraries the pages need: images (Pillow), arrays (numpy), the audio codec
+    try:
+        from PIL import Image
+        import numpy as np
+        from shstudio import audio
+        Image.fromarray(np.zeros((4, 4, 4), np.uint8)).convert('RGB').tobytes()
+        audio._native()
+        info += ' | pillow, numpy, audio codec ok'
+    except Exception as ex:     # noqa: BLE001
+        ok = False
+        info += f' | library check failed: {ex!r}'
     print('SMOKE', 'OK' if ok else 'FAIL', info, flush=True)
     os.environ['SHS_SMOKE_RESULT'] = '0' if ok else '1'
     win.destroy()

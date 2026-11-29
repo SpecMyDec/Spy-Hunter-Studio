@@ -48,7 +48,9 @@ for pat in 'libstdc++.so*' 'libgcc_s.so*' \
            'libfontconfig.so*' 'libfreetype.so*' 'libexpat.so*' \
            'libasound.so*' 'libdbus-1.so*' 'libnss3.so*' 'libnssutil3.so*' 'libsmime3.so*' 'libnspr4.so*' \
            'libplc4.so*' 'libplds4.so*'; do
-  find "$INT" -maxdepth 1 -name "$pat" -print -delete
+  # (hash-named files such as libxcb-9065bb12.so are private copies a Python package
+  #  ships for itself - Pillow - and must stay)
+  find "$INT" -maxdepth 1 -name "$pat" ! -regex '.*-[0-9a-f]\{8\}\.so.*' -print -delete
 done
 cp app/icon.png "$APPDIR/spy-hunter-studio.png"
 cp app/icon.png "$APPDIR/.DirIcon"
