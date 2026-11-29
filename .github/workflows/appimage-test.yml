@@ -1,0 +1,25 @@
+name: Test an AppImage on Arch Linux
+
+# Start a release's AppImage in an Arch Linux container (current Mesa, libstdc++ and
+# fontconfig, like CachyOS) to check it launches on a current distribution.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag whose AppImage to test (e.g. v1.3.2)
+        required: true
+
+jobs:
+  arch:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Arch packages (display, Mesa, fonts, Qt WebEngine host libraries)
+        run: bash scripts/arch_test_deps.sh
+      - name: Download the AppImage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p "*.AppImage"
+      - name: Start it
+        run: bash scripts/smoke_appimage.sh Spy-Hunter-Studio-*-x86_64.AppImage
