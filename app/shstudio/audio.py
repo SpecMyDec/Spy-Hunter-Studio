@@ -128,6 +128,11 @@ def _native():
     if _lib is None:
         here = os.path.dirname(os.path.abspath(__file__))
         dirs = [os.path.join(here, '..', 'native'), os.path.join(here, 'native')]
+        meipass = getattr(sys, '_MEIPASS', None)          # the frozen program's bundle
+        if meipass:
+            dirs = [os.path.join(meipass, 'native'), meipass] + dirs
+        if getattr(sys, 'frozen', False):
+            dirs.append(os.path.join(os.path.dirname(sys.executable), 'native'))
         cands = [os.path.join(d, _lib_name()) for d in dirs]
         path = next((p for p in cands if os.path.isfile(p)), None)
         if path is None and not sys.platform.startswith('win'):
@@ -135,7 +140,8 @@ def _native():
         if path is None:
             raise FileNotFoundError(
                 f'{_lib_name()} is missing (MC3 audio codec). On Linux/macOS install a C compiler '
-                '(e.g. gcc) and it is built automatically, or run app/native/build.sh.')
+                '(e.g. gcc) and it is built automatically, or run app/native/build.sh. '
+                f'Looked in: {", ".join(os.path.normpath(d) for d in dirs)}')
         _lib = ctypes.CDLL(os.path.abspath(path))
         _lib.mc3_decode.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         _lib.mc3_encode.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]

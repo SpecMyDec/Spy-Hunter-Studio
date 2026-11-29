@@ -50,8 +50,12 @@ for pat in 'libstdc++.so*' 'libgcc_s.so*' \
            'libplc4.so*' 'libplds4.so*'; do
   # (hash-named files such as libxcb-9065bb12.so are private copies a Python package
   #  ships for itself - Pillow - and must stay)
-  find "$INT" -maxdepth 1 -name "$pat" ! -regex '.*-[0-9a-f]\{8\}\.so.*' -print -delete
+  find "$INT" -maxdepth 1 -name "$pat" ! -name '*-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].so*' -print -delete
 done
+# the audio codec, where the program looks for it (shown in the build log)
+mkdir -p "$INT/native"
+cp app/native/libshaudio.so "$INT/native/"
+ls -l "$INT/native" 
 cp app/icon.png "$APPDIR/spy-hunter-studio.png"
 cp app/icon.png "$APPDIR/.DirIcon"
 cat > "$APPDIR/spy-hunter-studio.desktop" <<'EOF'
