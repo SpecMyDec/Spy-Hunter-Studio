@@ -10,6 +10,7 @@ From [Releases](../../releases):
 
 - **Windows**: `Spy-Hunter-Studio-<version>.zip`. Unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit).
 - **Linux**: `Spy-Hunter-Studio-<version>-x86_64.AppImage`. Make it executable (`chmod +x Spy-Hunter-Studio-*.AppImage`, or tick *Allow executing* in its file properties) and run it; nothing else to install. Your mods are kept in `~/.local/share/Spy Hunter Studio/workspace`.
+  If the window does not appear, start it from a terminal to see why; `SHS_SOFTWARE=1 ./Spy-Hunter-Studio-*.AppImage` draws without the GPU, for graphics drivers that will not load.
 - macOS: run it from source (see below).
 
 On first start, point it at your Spy Hunter (USA) ISO on the Home page. No game files are included.
