@@ -7,12 +7,17 @@
  *   then nsub rows of one u32 per channel; each u32 = 10 x 3-bit codes
  *   (sample i in bits 3i..3i+2: bits 0-1 index, bit 2 sign) + 2-bit mode (bits 30-31)
  *
- * Build: cl /O2 /LD shaudio.c /Fe:shaudio.dll
+ * Build: cl /O2 /LD shaudio.c /Fe:shaudio.dll   (Windows)
+ *        cc -O2 -shared -fPIC shaudio.c -o libshaudio.so   (Linux; see build.sh)
  */
 #include <stdint.h>
 #include <string.h>
 
+#ifdef _WIN32
 #define EXPORT __declspec(dllexport)
+#else
+#define EXPORT __attribute__((visibility("default")))
+#endif
 
 static const int step_indexes[4] = { 5, 1, -1, -3 };
 #include "mc3_tables.h"   /* static const uint16_t step_sizes[4][4][64] */

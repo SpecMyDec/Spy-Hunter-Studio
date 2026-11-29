@@ -16,6 +16,7 @@ Which constants are positions (found by rule, the same rule for both classes):
 * advance() distance in initStartPositions, and the jump point (235, -88.7, -3.5) in update
 * the drop ray: start height 2 (setXYZ z) and length 4, in initEntities and placeBarrels
 """
+import re
 import struct
 
 LEVEL_CLASS = {'PG1': '16ShProvingGrounds', 'PG2': '17ShProvingGrounds2'}
@@ -168,4 +169,113 @@ def restore(elf, orig, cls):
         b[lui:lui + 4] = orig[lui:lui + 4]
         if ori:
             b[ori:ori + 4] = orig[ori:ori + 4]
+    return bytes(b)
+
+
+# ---------------------------------------------------------------- traffic list (NPC.TXT)
+# A placed AI vehicle only appears if the level's traffic manager has one of its type in
+# its pool, and the pool is filled from the level's NPC list (ShLevel::initEntities ->
+# ShLoadLevel::readLevelNPC -> ShTrafficManager::loadBot -> ShBotBank::load ->
+# ShBot::Create). Every level's constructor copies 'cdrom0:\\XX\\NPC.TXT' into the level
+# (+0x12884) - except the Proving Grounds, which set no name, so they never get traffic.
+# npc_patch makes their constructor copy 'cdrom0:\\PGn\\NPC.TXT' too: the cdrom branch's
+# closing jump goes to the first host0 block (only used when running from a PC), which
+# now holds the 20-byte copy and then jumps on; the string goes over the dead host0
+# '../rom/.../PFX.TXT' path. (In two-player mode the game looks for MPNPC.TXT instead.)
+NPC_FIELD = 0x2884            # off the level + 0x10000 base the constructor keeps in $v1
+
+
+def _npc_sites(elf, cls, need_str=True):
+    funcs, text = _symbols(elf)
+    va, size = funcs[f'__{cls}']
+    o0 = _v2o(text, va)
+    W = list(struct.unpack_from(f'<{size // 4}I', elf, o0))
+    # the two path-mode tests: beqz $v0, <../rom block>; beqz $v0, <host0:PGn block>
+    tg = [va + 4 * k + 4 + ((w & 0xFFFF) - (0x10000 if w & 0x8000 else 0)) * 4
+          for k, w in enumerate(W) if w & 0xFFFF0000 == 0x10400000]
+    if len(tg) < 2:
+        raise ValueError('constructor layout not recognised')
+    rom_block, host_block = tg[0], tg[1]
+    bk = (host_block - 8 - va) // 4               # the cdrom branch's closing 'b'
+    w = W[bk]
+    if w >> 16 != 0x1000:
+        raise ValueError('constructor layout not recognised (no closing branch)')
+    end = host_block - 8 + 4 + ((w & 0xFFFF) - (0x10000 if w & 0x8000 else 0)) * 4
+    # the dead '../rom/.../PFX' string the rom block loads
+    s_addr = None
+    for k in range((rom_block - va) // 4, len(W) - 1):
+        a, b = W[k], W[k + 1]
+        if a >> 26 == 0xF and b >> 26 == 9 and (b >> 21) & 31 == (a >> 16) & 31:
+            addr = ((a & 0xFFFF) << 16) + ((b & 0xFFFF) - (0x10000 if b & 0x8000 else 0))
+            try:
+                so = _v2o_any(elf, addr)
+            except ValueError:
+                continue
+            s = elf[so:elf.index(b'\0', so)]
+            if s.startswith(b'host0:../') and re.search(rb'PFX\d?\.TXT$', s.upper()) and len(s) >= 20 and addr % 4 == 0:
+                s_addr = addr
+                break
+    if s_addr is None and need_str:
+        raise ValueError('no spare string found')
+    return {'branch': o0 + 4 * bk, 'block': o0 + (host_block - va), 'block_va': host_block,
+            'end_va': end, 'str_va': s_addr, 'str': _v2o_any(elf, s_addr) if s_addr else None}
+
+
+def _v2o_any(elf, v):
+    shoff = struct.unpack_from('<I', elf, 0x20)[0]
+    shn = struct.unpack_from('<H', elf, 0x30)[0]
+    for i in range(shn):
+        s = struct.unpack_from('<10I', elf, shoff + 40 * i)
+        if s[3] and s[1] != 8 and s[3] <= v < s[3] + s[5]:
+            return s[4] + v - s[3]
+    raise ValueError(hex(v))
+
+
+def npc_patched(elf, cls):
+    st = _npc_sites(elf, cls, need_str=False)
+    return struct.unpack_from('<I', elf, st['branch'])[0] == 0x10000001
+
+
+def npc_patch(elf, code):
+    """Make a Proving Grounds level read cdrom0:\\<code>\\NPC.TXT. Returns the new program."""
+    cls = LEVEL_CLASS[code]
+    if npc_patched(elf, cls):
+        return elf
+    st = _npc_sites(elf, cls)
+    name = ('cdrom0:\\' + code + '\\NPC.TXT').encode() + b'\0'
+    assert len(name) == 20
+    b = bytearray(elf)
+    b[st['str']:st['str'] + 20] = name
+    S = st['str_va']
+    hi, lo = (S + 0x8000) >> 16 & 0xFFFF, S & 0xFFFF
+    A3, A0, A1, A2, V1 = 7, 4, 5, 6, 3
+
+    def i_type(op, rs, rt, imm):
+        return (op << 26) | (rs << 21) | (rt << 16) | (imm & 0xFFFF)
+    f = NPC_FIELD
+    words = [
+        i_type(0x0F, 0, A3, hi),                  # lui   a3, hi(str)
+        i_type(0x09, A3, A3, lo),                 # addiu a3, a3, lo(str)
+        i_type(0x1A, A3, A0, 7), i_type(0x1B, A3, A0, 0),       # ldl/ldr a0, 0(a3)
+        i_type(0x1A, A3, A1, 15), i_type(0x1B, A3, A1, 8),      # ldl/ldr a1, 8(a3)
+        i_type(0x23, A3, A2, 16),                 # lw    a2, 16(a3)
+        i_type(0x2C, V1, A0, f + 7), i_type(0x2D, V1, A0, f),   # sdl/sdr a0, +0(v1)
+        i_type(0x2C, V1, A1, f + 15), i_type(0x2D, V1, A1, f + 8),
+        i_type(0x2B, V1, A2, f + 16),             # sw    a2, +16(v1)
+    ]
+    pc = st['block_va'] + 4 * len(words)
+    words.append(0x10000000 | (((st['end_va'] - (pc + 4)) >> 2) & 0xFFFF))   # b end
+    words.append(0x3C020001)                      # lui v0, 1   (the original delay slot)
+    for k, w in enumerate(words):
+        struct.pack_into('<I', b, st['block'] + 4 * k, w)
+    struct.pack_into('<I', b, st['branch'], 0x10000001)        # b <block> (its delay slot stays)
+    return bytes(b)
+
+
+def npc_restore(elf, orig, code):
+    cls = LEVEL_CLASS[code]
+    st = _npc_sites(orig, cls)
+    b = bytearray(elf)
+    for o, n in ((st['branch'], 4), (st['block'], 14 * 4), (st['str'], 20)):
+        b[o:o + n] = orig[o:o + n]
     return bytes(b)

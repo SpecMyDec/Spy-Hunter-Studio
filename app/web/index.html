@@ -37,9 +37,9 @@
     <p class="lead">Edit Spy Hunter (PS2, 2001): place enemies and traffic along each mission, tune weapon damage, change target objects and replace textures. Your changes are kept as modded files in the workspace; <b>Build ISO</b> writes a new disc image and never touches the original.</p>
     <div class="card">
       <h2>Files</h2>
-      <div class="setrow"><label>Original ISO</label><input id="setIso" readonly><button data-browse="iso">Browse…</button></div>
-      <div class="setrow"><label>PCSX2 program</label><input id="setPcsx2" readonly><button data-browse="pcsx2">Browse…</button></div>
-      <div class="setrow"><label>Modded ISO (output)</label><input id="setOut" readonly><button data-browse="out_iso">Browse…</button></div>
+      <div class="setrow"><label>Original ISO</label><input id="setIso" data-setting="iso" title="Browse, or type / paste the path and press Enter" placeholder="Path to SpyHunter (USA).iso"><button data-browse="iso">Browse…</button></div>
+      <div class="setrow"><label>PCSX2 program</label><input id="setPcsx2" data-setting="pcsx2" title="Browse, or type / paste the path and press Enter" placeholder="PCSX2 program (pcsx2-qt.exe, AppImage, ...)"><button data-browse="pcsx2">Browse…</button></div>
+      <div class="setrow"><label>Modded ISO (output)</label><input id="setOut" data-setting="out_iso" title="Browse, or type / paste the path and press Enter" placeholder="Where to write the modded ISO"><button data-browse="out_iso">Browse…</button></div>
       <div id="isoStatus" class="status"></div>
     </div>
     <div class="card">
@@ -254,6 +254,12 @@
           <select id="mdlSpeed" title="Speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
           <label class="chk"><input type="checkbox" id="mdlLoop" checked> Loop</label>
           <span id="mdlAnimName" class="dim small"></span>
+        </div>
+        <div class="animbar">
+          <span class="small dim">Export with the model (.glb, opens in Blender):</span>
+          <button id="mdlExpOne" title="The model with its textures and this animation">This animation…</button>
+          <button id="mdlExpModel" title="The model with all of its animations in one file (one action each)">All of this model's animations…</button>
+          <button id="mdlExpAll" title="Every animated model of every level and the menus, one .glb each with all of its animations, into a new folder (one subfolder per level)">Export all animations…</button>
         </div>
       </div>
     </div>

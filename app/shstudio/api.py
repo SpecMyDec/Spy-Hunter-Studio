@@ -65,6 +65,11 @@ class Api(MediaMixin):
     def set_setting(self, key, value):
         if key not in ('iso', 'pcsx2', 'out_iso'):
             return {'error': 'unknown setting'}
+        value = os.path.expanduser((value or '').strip().strip('"').strip("'"))
+        if key in ('iso', 'pcsx2') and value and not os.path.exists(value):
+            return {'error': f'Not found: {value}'}
+        if key == 'out_iso' and value and not os.path.isdir(os.path.dirname(os.path.abspath(value))):
+            return {'error': f'That folder does not exist: {os.path.dirname(value)}'}
         self._p.set(key, value)
         self._arc.clear()
         self._types_cache = None
@@ -74,11 +79,12 @@ class Api(MediaMixin):
     def browse(self, key):
         import webview
         if key == 'out_iso':
-            r = self._win.create_file_dialog(webview.SAVE_DIALOG, save_filename='SpyHunter (USA) [Modded].iso',
+            r = self._file_dialog(webview.FileDialog.SAVE, save_filename='SpyHunter (USA) [Modded].iso',
                                              file_types=('Disc image (*.iso)',))
         else:
-            ft = ('Disc image (*.iso)',) if key == 'iso' else ('Programs (*.exe)',)
-            r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=ft)
+            from . import dialogs
+            ft = ('Disc image (*.iso)',) if key == 'iso' else dialogs.program_filters()
+            r = self._file_dialog(webview.FileDialog.OPEN, file_types=ft)
         if not r:
             return self.state()
         path = r if isinstance(r, str) else r[0]
@@ -173,7 +179,57 @@ class Api(MediaMixin):
         types = {b.get('Type') for b in newb if b.kind == 'AI' and b.get('Type')}
         types |= {r.get('type') for r in (npc or []) if r.get('type')}
         imported = self._ensure_ai_types(code, mp, types)
-        return {'ok': True, 'changed': changed, 'imported': imported, 'modded': self._p.modded_files()}
+        npc_added = self._ensure_npc_rows(code, mp, newb)
+        return {'ok': True, 'changed': changed, 'imported': imported, 'npc_added': npc_added,
+                'modded': self._p.modded_files()}
+
+    def _ensure_npc_rows(self, code, mp, blocks):
+        """A placed AI vehicle only appears when the level's traffic list (NPC.TXT) gives
+        its type a pool: the game builds that many of each listed type at load and a
+        trigger takes a free one (ShTrafficManager::getBot); a type with no pool silently
+        never spawns. Types the user placed that the list lacks are added (traffic as
+        'civilian', others as 'enemy', pool = how many are placed, at most 3). The
+        Proving Grounds have no list at all: one is created and the level's constructor
+        patched to read it (pgcode.npc_patch). Types the shipped level already places are
+        left as they were. -> [[type, pool]]"""
+        from collections import Counter
+        special = {'Weapons_Van', 'Weapons_Boat'}          # built by the level, own trigger
+        placed = Counter(b.get('Type') for b in blocks
+                         if b.kind == 'AI' and b.get('Type') and b.get('Type') not in special)
+        files = self._p.level_files(code, mp)
+        shipped = set()
+        try:
+            shipped = {b.get('Type') for b in objtxt.parse(self._p.read_text(files['objects'], original=True)).blocks
+                       if b.kind == 'AI'}
+        except FileNotFoundError:
+            pass
+        npath = files['npc']
+        if not npath and code not in pgcode.LEVEL_CLASS:
+            return []
+        if not npath:
+            npath = f'{code}/{"MP" if mp else ""}NPC.TXT'
+        text = self._p.read_text(npath) if npath in [f'{code}/{n}' for n in self._p.list_dir(code)] else ''
+        rows = tables.parse_npc(text) if text else []
+        listed = {r['type'] for r in rows}
+        need = sorted(t for t in placed if t not in listed and t not in shipped)
+        if not need:
+            return []
+        added = []
+        for t in need:
+            n = min(3, placed[t])
+            rows.append({'category': 'civilian' if t.startswith('NPC_') else 'enemy', 'type': t, 'count': n})
+            added.append([t, n])
+        if text:
+            out = tables.write_npc(text, rows)
+        else:
+            out = '\r\n'.join(f"{r['category']:<10} {r['type']:<16} {int(r['count'])}" for r in rows) + '\r\n'
+        self._p.write(npath, out)
+        if code in pgcode.LEVEL_CLASS:
+            elf = self._p.read(ELF)
+            nd = pgcode.npc_patch(elf, code)
+            if nd != elf:
+                self._p.write(ELF, nd)
+        return added
 
     def _ensure_ai_types(self, code, mp, types):
         """Copy in the vehicles of AI types this level does not ship (from a level that
@@ -198,10 +254,13 @@ class Api(MediaMixin):
                 orig |= {r['type'] for r in tables.parse_npc(self._p.read_text(files['npc'], original=True))}
         except Exception:      # noqa: BLE001
             pass
+        shipped_d = self._p.read(dpath, original=True)
         for t in sorted(set(types) - orig):
             rec = bt.get(t)
-            if not rec or aitypes.has_type(nd, rec['model']):
-                continue
+            if not rec or aitypes.has_type(shipped_d, rec['model']):
+                continue        # the level ships this vehicle
+            # copied in (now or by an earlier save): import_type adds only what is missing,
+            # e.g. a dependency an older version did not copy
             for src, _name in LEVELS:
                 try:
                     sd = self._p.read(f'{src}/{src}D.PCK', original=True)
@@ -209,8 +268,9 @@ class Api(MediaMixin):
                     continue
                 if aitypes.has_type(sd, rec['model']):
                     st = self._p.read(f'{src}/{src}.PCK', original=True)
-                    nd, nl, _ = aitypes.import_type(nd, nl, sd, st, rec['model'])
-                    done.append([t, src])
+                    nd, nl, cop = aitypes.import_type(nd, nl, sd, st, rec['model'])
+                    if cop:
+                        done.append([t, src])
                     break
         if nd is not dd:
             self._store_archive(dpath, nd)
@@ -235,7 +295,7 @@ class Api(MediaMixin):
                 self._edits.pop(path.upper(), None)
         if code in pgcode.LEVEL_CLASS and self._p.is_modded(ELF):
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
-            nd = pgcode.restore(cur, orig, pgcode.LEVEL_CLASS[code])
+            nd = pgcode.npc_restore(pgcode.restore(cur, orig, pgcode.LEVEL_CLASS[code]), orig, code)
             if nd != cur:
                 if nd == orig:
                     self._p.revert(ELF)
@@ -634,7 +694,7 @@ class Api(MediaMixin):
     @safe
     def world_export_obj(self, code, mp):
         import webview
-        r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+        r = self._file_dialog(webview.FileDialog.FOLDER)
         if not r:
             return {'cancelled': True}
         folder = os.path.join(r if isinstance(r, str) else r[0], f'{code}{"_2P" if mp else ""}_level')
@@ -660,7 +720,7 @@ class Api(MediaMixin):
     @safe
     def world_import_obj(self, code, mp):
         import webview
-        r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=('Wavefront OBJ (*.obj)',))
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Wavefront OBJ (*.obj)',))
         if not r:
             return {'cancelled': True}
         fn = r if isinstance(r, str) else r[0]
@@ -689,13 +749,36 @@ class Api(MediaMixin):
             out.append({'path': a, 'modded': self._p.is_modded(a)})
         return out
 
+    ALL = 'ALL'      # the textures page's "All archives" pseudo-archive
+
+    def _tex_ref(self, path, i):
+        """(archive, index) of item i of path; for ALL, from the list tex_list built."""
+        if path == self.ALL:
+            if not getattr(self, '_tex_all', None):
+                self.tex_list(self.ALL)
+            return self._tex_all[int(i)]
+        return path, int(i)
+
     @safe
     def tex_list(self, path):
+        def item(i, t, arc=None):
+            it = {'i': i, 'name': t.name.replace('\\', '/').split('/')[-1], 'full': t.name,
+                  'w': t.w, 'h': t.h, 'fmt': texture.PSM_NAMES.get(t.psm, hex(t.psm)), 'mips': t.nlevels}
+            if arc:
+                it['arc'] = arc
+            return it
+        if path == self.ALL:
+            items, refs = [], []
+            for arc in self._p.texture_archives():
+                _d, ts = self._archive(arc)
+                for k, t in enumerate(ts):
+                    items.append(item(len(refs), t, arc))
+                    refs.append((arc, k))
+            self._tex_all = refs
+            return {'path': path, 'modded': False, 'items': items}
         d, ts = self._archive(path)
         return {'path': path, 'modded': self._p.is_modded(path),
-                'items': [{'i': i, 'name': t.name.replace('\\', '/').split('/')[-1], 'full': t.name,
-                           'w': t.w, 'h': t.h, 'fmt': texture.PSM_NAMES.get(t.psm, hex(t.psm)),
-                           'mips': t.nlevels} for i, t in enumerate(ts)]}
+                'items': [item(i, t) for i, t in enumerate(ts)]}
 
     def _png(self, img, max_side=None):
         if max_side:
@@ -707,24 +790,30 @@ class Api(MediaMixin):
 
     @safe
     def tex_thumbs(self, path, start, count, size=96):
-        d, ts = self._archive(path)
+        if path == self.ALL and not getattr(self, '_tex_all', None):
+            self.tex_list(self.ALL)
+        n = len(self._tex_all) if path == self.ALL else len(self._archive(path)[1])
         out = []
-        for i in range(start, min(len(ts), start + count)):
-            out.append(self._png(texture.to_image(d, ts[i]), size))
+        for i in range(start, min(n, start + count)):
+            arc, k = self._tex_ref(path, i)
+            d, ts = self._archive(arc)
+            out.append(self._png(texture.to_image(d, ts[k]), size))
         return {'start': start, 'images': out}
 
     @safe
     def tex_image(self, path, i):
+        path, i = self._tex_ref(path, i)
         d, ts = self._archive(path)
         return {'png': self._png(texture.to_image(d, ts[i]))}
 
     @safe
     def tex_export(self, path, i):
         import webview
+        path, i = self._tex_ref(path, i)
         d, ts = self._archive(path)
         t = ts[i]
         name = os.path.splitext(t.name.replace('\\', '/').split('/')[-1])[0] + '.png'
-        r = self._win.create_file_dialog(webview.SAVE_DIALOG, save_filename=name, file_types=('PNG image (*.png)',))
+        r = self._file_dialog(webview.FileDialog.SAVE, save_filename=name, file_types=('PNG image (*.png)',))
         if not r:
             return {'cancelled': True}
         out = r if isinstance(r, str) else r[0]
@@ -734,10 +823,19 @@ class Api(MediaMixin):
     @safe
     def tex_export_all(self, path):
         import webview
-        r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+        r = self._file_dialog(webview.FileDialog.FOLDER)
         if not r:
             return {'cancelled': True}
         folder = r if isinstance(r, str) else r[0]
+        if path == self.ALL:            # every archive, one subfolder each
+            total = 0
+            for arc in self._p.texture_archives():
+                total += self._export_textures(arc, folder)
+            return {'saved': folder, 'count': total}
+        n = self._export_textures(path, folder)
+        return {'saved': os.path.join(folder, path.replace('/', '_')), 'count': n}
+
+    def _export_textures(self, path, folder):
         d, ts = self._archive(path)
         sub = os.path.join(folder, path.replace('/', '_'))
         os.makedirs(sub, exist_ok=True)
@@ -749,7 +847,7 @@ class Api(MediaMixin):
                 n = f'{base}_{k}'; k += 1
             used.add(n.lower())
             texture.to_image(d, t).save(os.path.join(sub, n + '.png'))
-        return {'saved': sub, 'count': len(ts)}
+        return len(ts)
 
     def _import_into(self, path, pairs):
         d, ts = self._archive(path)
@@ -765,22 +863,38 @@ class Api(MediaMixin):
     @safe
     def tex_import(self, path, i):
         import webview
-        r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.tga)',))
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.tga)',))
         if not r:
             return {'cancelled': True}
         f = r if isinstance(r, str) else r[0]
-        self._import_into(path, [(i, f)])
-        return {'ok': True, 'png': self.tex_image(path, i)['png']}
+        arc, k = self._tex_ref(path, i)
+        self._import_into(arc, [(k, f)])
+        return {'ok': True, 'png': self.tex_image(arc, k)['png']}
 
     @safe
     def tex_import_folder(self, path):
         """Import every PNG in a folder whose name matches a texture in the archive
         (the names tex_export_all writes)."""
         import webview
-        r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+        r = self._file_dialog(webview.FileDialog.FOLDER)
         if not r:
             return {'cancelled': True}
         folder = r if isinstance(r, str) else r[0]
+        if path == self.ALL:            # the layout tex_export_all(ALL) writes: one subfolder per archive
+            count = 0
+            for arc in self._p.texture_archives():
+                sub = os.path.join(folder, arc.replace('/', '_'))
+                if os.path.isdir(sub):
+                    count += self._import_folder(arc, sub)
+            if not count:
+                return {'error': 'No archive subfolders with matching PNGs (use the layout Export all writes).'}
+            return {'ok': True, 'count': count}
+        n = self._import_folder(path, folder)
+        if not n:
+            return {'error': 'No PNGs in that folder match texture names in this archive.'}
+        return {'ok': True, 'count': n}
+
+    def _import_folder(self, path, folder):
         d, ts = self._archive(path)
         names = {}
         used = set()
@@ -796,10 +910,9 @@ class Api(MediaMixin):
             b, ext = os.path.splitext(fn)
             if ext.lower() == '.png' and b.lower() in names:
                 pairs.append((names[b.lower()], os.path.join(folder, fn)))
-        if not pairs:
-            return {'error': 'No PNGs in that folder match texture names in this archive.'}
-        self._import_into(path, pairs)
-        return {'ok': True, 'count': len(pairs)}
+        if pairs:
+            self._import_into(path, pairs)
+        return len(pairs)
 
     # ------------------------------------------------------------ build / play
     @safe
@@ -831,16 +944,22 @@ class Api(MediaMixin):
     @safe
     def play(self, which='modded'):
         exe = self._p.settings.get('pcsx2')
-        if not exe or not os.path.isfile(exe):
+        if not exe or not os.path.exists(exe):
             return {'error': 'Set the PCSX2 program on the Home page first.'}
         iso = self._p.settings['out_iso'] if which == 'modded' else self._p.settings['iso']
         if not os.path.isfile(iso):
             return {'error': 'Build the modded ISO first.' if which == 'modded' else 'Original ISO not found.'}
-        subprocess.Popen([exe, iso], cwd=os.path.dirname(exe))
+        if exe.lower().endswith('.app') and os.path.isdir(exe):          # macOS app bundle
+            subprocess.Popen(['open', '-a', exe, '--args', iso])
+        else:
+            if not os.name == 'nt' and not os.access(exe, os.X_OK):      # e.g. a downloaded AppImage
+                return {'error': f'PCSX2 is not executable: chmod +x "{exe}"'}
+            subprocess.Popen([exe, iso], cwd=os.path.dirname(exe))
         return {'ok': True, 'iso': iso}
 
     @safe
     def open_folder(self, which):
         p = self._p.root if which == 'workspace' else os.path.dirname(self._p.settings['out_iso'])
-        os.startfile(p)
+        from . import dialogs
+        dialogs.open_path(p)
         return {'ok': True}

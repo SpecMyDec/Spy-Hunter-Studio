@@ -14,6 +14,7 @@ Files:
     .#libasps2.irx.*  copies of the sound driver (not sounds).
 """
 import ctypes
+import sys
 import os
 import struct
 
@@ -97,18 +98,47 @@ def category(name):
 _lib = None
 
 
+def _lib_name():
+    if sys.platform.startswith('win'):
+        return 'shaudio.dll'
+    return 'libshaudio.dylib' if sys.platform == 'darwin' else 'libshaudio.so'
+
+
+def _build_native(src_dir):
+    """Linux / macOS: compile native/shaudio.c with the system C compiler into a per-user
+    cache (once). Returns the library path or None."""
+    import shutil
+    import subprocess
+    src = os.path.join(src_dir, 'shaudio.c')
+    cc = shutil.which('cc') or shutil.which('gcc') or shutil.which('clang')
+    if not (cc and os.path.isfile(src)):
+        return None
+    cache = os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'spy-hunter-studio')
+    os.makedirs(cache, exist_ok=True)
+    out = os.path.join(cache, _lib_name())
+    if os.path.isfile(out) and os.path.getmtime(out) >= os.path.getmtime(src):
+        return out
+    flags = ['-dynamiclib'] if sys.platform == 'darwin' else ['-shared', '-fPIC']
+    r = subprocess.run([cc, '-O2', *flags, '-I', src_dir, src, '-o', out], capture_output=True, text=True)
+    return out if r.returncode == 0 and os.path.isfile(out) else None
+
+
 def _native():
     global _lib
     if _lib is None:
         here = os.path.dirname(os.path.abspath(__file__))
-        for p in (os.path.join(here, '..', 'native', 'shaudio.dll'), os.path.join(here, 'native', 'shaudio.dll')):
-            if os.path.isfile(p):
-                _lib = ctypes.CDLL(os.path.abspath(p))
-                _lib.mc3_decode.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-                _lib.mc3_encode.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
-                break
-        else:
-            raise FileNotFoundError('shaudio.dll is missing (MC3 audio codec)')
+        dirs = [os.path.join(here, '..', 'native'), os.path.join(here, 'native')]
+        cands = [os.path.join(d, _lib_name()) for d in dirs]
+        path = next((p for p in cands if os.path.isfile(p)), None)
+        if path is None and not sys.platform.startswith('win'):
+            path = next((b for b in (_build_native(d) for d in dirs if os.path.isdir(d)) if b), None)
+        if path is None:
+            raise FileNotFoundError(
+                f'{_lib_name()} is missing (MC3 audio codec). On Linux/macOS install a C compiler '
+                '(e.g. gcc) and it is built automatically, or run app/native/build.sh.')
+        _lib = ctypes.CDLL(os.path.abspath(path))
+        _lib.mc3_decode.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        _lib.mc3_encode.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
     return _lib
 
 

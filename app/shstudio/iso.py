@@ -85,6 +85,57 @@ class Iso:
         return self._read(e.lba * SEC, e.size)
 
 
+def _dir_records(data):
+    recs, i = [], 0
+    while i < len(data):
+        ln = data[i]
+        if ln == 0:
+            i = (i // SEC + 1) * SEC
+            continue
+        recs.append(data[i:i + ln])
+        i += ln
+    return recs
+
+
+def _file_record(tmpl, name, lba, size):
+    """A directory record like tmpl (same dates, flags and XA bytes) for another file."""
+    tnl = tmpl[32]
+    sysuse = tmpl[33 + tnl + (1 - tnl % 2):]           # after the name and its pad byte
+    nb = name.encode('latin1')
+    body = bytearray(tmpl[:33])
+    body[2:10] = struct.pack('<I', lba) + struct.pack('>I', lba)
+    body[10:18] = struct.pack('<I', size) + struct.pack('>I', size)
+    body[32] = len(nb)
+    body += nb + (b'\0' if len(nb) % 2 == 0 else b'') + sysuse
+    body[0] = len(body)
+    return bytes(body)
+
+
+def _replace_files(f, plan, end_lba, report):
+    for e, data in sorted(plan, key=lambda p: p[0].path):
+        need = (len(data) + SEC - 1) // SEC
+        if need <= e.sectors:
+            lba = e.lba
+            where = 'in place'
+        else:
+            lba = end_lba
+            end_lba += need
+            where = f'moved to sector {lba} (grew {e.sectors} -> {need} sectors)'
+        f.seek(lba * SEC)
+        f.write(data)
+        pad = need * SEC - len(data)
+        # clear the rest of the old allocation too, so no stale bytes remain
+        if lba == e.lba and e.sectors > need:
+            pad += (e.sectors - need) * SEC
+        f.write(b'\0' * pad)
+        # directory record: LBA at +2 (LE) +6 (BE), size at +10 (LE) +14 (BE)
+        f.seek(e.rec_pos + 2)
+        f.write(struct.pack('<I', lba) + struct.pack('>I', lba)
+                + struct.pack('<I', len(data)) + struct.pack('>I', len(data)))
+        report.append(f'{e.path}: {e.size} -> {len(data)} bytes, {where}')
+    return end_lba
+
+
 def build(src_iso, out_iso, replacements, progress=None):
     """Write out_iso = src_iso with files replaced.
 
@@ -93,12 +144,21 @@ def build(src_iso, out_iso, replacements, progress=None):
     if os.path.abspath(src_iso).lower() == os.path.abspath(out_iso).lower():
         raise ValueError('The output ISO must be a different file from the original')
     iso = Iso(src_iso)
-    plan = []
+    plan, new = [], {}
     for path, data in replacements.items():
         e = iso.get(path)
-        if e is None or e.isdir:
+        if e is not None and e.isdir:
             iso.close()
-            raise FileNotFoundError(f'{path} is not on the disc')
+            raise FileNotFoundError(f'{path} is a folder on the disc')
+        if e is None:
+            # a file the disc does not have: added to its (existing) folder
+            folder, _, name = path.replace('\\', '/').rpartition('/')
+            d = iso.get(folder) if folder else None
+            if d is None or not d.isdir:
+                iso.close()
+                raise FileNotFoundError(f'{path}: the folder {folder or "(root)"} is not on the disc')
+            new.setdefault(folder.upper(), [d, iso._read(d.lba * SEC, d.size), []])[2].append((name.upper(), data))
+            continue
         plan.append((e, data))
     blocks = iso.volume_blocks
     iso.close()
@@ -110,27 +170,33 @@ def build(src_iso, out_iso, replacements, progress=None):
     report = []
     with open(tmp, 'r+b') as f:
         end_lba = os.path.getsize(src_iso) // SEC
-        for e, data in sorted(plan, key=lambda p: p[0].path):
-            need = (len(data) + SEC - 1) // SEC
-            if need <= e.sectors:
-                lba = e.lba
-                where = 'in place'
-            else:
+        end_lba = _replace_files(f, plan, end_lba, report)
+        # new files last: inserting their records moves the folder's other records, so
+        # the folder is re-read after the replaced files' records were updated in place
+        for folder, (d, _old, files) in sorted(new.items()):
+            f.seek(d.lba * SEC)
+            recs = _dir_records(f.read(d.size))
+            tmpl = next(r for r in reversed(recs) if r[33:33 + r[32]] not in (b'\x00', b'\x01') and not r[25] & 2)
+            for name, data in files:
+                need = max(1, (len(data) + SEC - 1) // SEC)
                 lba = end_lba
                 end_lba += need
-                where = f'moved to sector {lba} (grew {e.sectors} -> {need} sectors)'
-            f.seek(lba * SEC)
-            f.write(data)
-            pad = need * SEC - len(data)
-            # clear the rest of the old allocation too, so no stale bytes remain
-            if lba == e.lba and e.sectors > need:
-                pad += (e.sectors - need) * SEC
-            f.write(b'\0' * pad)
-            # directory record: LBA at +2 (LE) +6 (BE), size at +10 (LE) +14 (BE)
-            f.seek(e.rec_pos + 2)
-            f.write(struct.pack('<I', lba) + struct.pack('>I', lba)
-                    + struct.pack('<I', len(data)) + struct.pack('>I', len(data)))
-            report.append(f'{e.path}: {e.size} -> {len(data)} bytes, {where}')
+                f.seek(lba * SEC)
+                f.write(data + b'\0' * (need * SEC - len(data)))
+                recs.append(_file_record(tmpl, name + ';1', lba, len(data)))
+                report.append(f'{folder}/{name}: added, {len(data)} bytes at sector {lba}')
+            # '.' and '..' first, then names in ISO order
+            head = recs[:2]
+            body = sorted(recs[2:], key=lambda r: r[33:33 + r[32]])
+            out = b''.join(head + body)
+            room = ((d.size + SEC - 1) // SEC) * SEC
+            if len(out) > room:
+                raise ValueError(f'No room in the folder {folder} on the disc for the new file')
+            f.seek(d.lba * SEC)
+            f.write(out + b'\0' * (room - len(out)))
+            for pos in (d.lba * SEC, d.rec_pos):          # the folder's own '.' record and its parent's record
+                f.seek(pos + 10)
+                f.write(struct.pack('<I', len(out)) + struct.pack('>I', len(out)))
         if end_lba > blocks:
             f.seek(16 * SEC + 80)
             f.write(struct.pack('<I', end_lba) + struct.pack('>I', end_lba))

@@ -192,6 +192,13 @@ def main():
     pd, pt = disc.read_file('PG1/PG1D.PCK'), disc.read_file('PG1/PG1.PCK')
     nd, nt, cop = aitypes.import_type(pd, pt, disc.read_file('GE1/GE1D.PCK'), disc.read_file('GE1/GE1.PCK'), 'road_lord.vk')
     assert aitypes.has_type(nd, 'road_lord.vk') and len(cop) == 5 and len(nt) > len(pt)
+    # a type's models that name other models bring those along (the 18-wheeler's boat_piece.vk)
+    _, _, cop = aitypes.import_type(pd, pt, disc.read_file('GE1/GE1D.PCK'), disc.read_file('GE1/GE1.PCK'), '18_wheeler.vk')
+    assert cop[0] == 'boat_piece.vk' and '18_wheeler.vk' in cop
+    # the Proving Grounds traffic-list patch, and back
+    for code in pgcode.LEVEL_CLASS:
+        ep = pgcode.npc_patch(elf, code)
+        assert pgcode.npc_patched(ep, pgcode.LEVEL_CLASS[code]) and pgcode.npc_restore(ep, elf, code) == elf
     # the spy car's multi-pass shaders give every part a texture, and stacked transforms read right
     rr = models.read_model(pd, models.models_in(pd)['interceptor.vk'])
     assert all(p['tex'] for p in rr['parts'])
@@ -225,11 +232,34 @@ def main():
         assert len(pgcode.sites(elf, cls)) == n, cls
         e2, k = pgcode.scale(elf, cls, 2.0, elf)
         assert k == n and e2 != elf and pgcode.restore(e2, elf, cls) == elf
+    # a disc with grown files AND a new file in the same folder reads back exactly
+    with tempfile.TemporaryDirectory() as tmp:
+        want = {'PG1/PG1D.PCK': pd + b'\0' * 70000, 'PG1/OBJECTS.TXT': disc.read_file('PG1/OBJECTS.TXT') + b'\r\n' * 3000,
+                'PG1/NPC.TXT': b'civilian   NPC_18_Wheeler   1\r\n'}
+        out = os.path.join(tmp, 't.iso')
+        isomod.build(path, out, want)
+        b2 = isomod.Iso(out)
+        assert all(b2.read_file(k) == v for k, v in want.items())
+        assert all(b2.read_file(e.path) == disc.read_file(e.path) for e in disc.files()
+                   if e.path.startswith('PG1/') and e.path not in want)
+        b2.close()
     with tempfile.TemporaryDirectory() as tmp:
         pr = Project(tmp)
         pr.set('iso', path)
         for code, _ in LEVELS:
             assert pr.level_files(code)['objects'], code
+        # animation export: the spy car with all of its animations as a valid .glb
+        import json as _json
+        from shstudio.api import Api
+        api = Api(tmp)
+        api._p.set('iso', path)
+        m = next(m for m in api.anim_catalog('PG1/PG1D.PCK')['models'] if m['name'] == 'interceptor.vk')
+        glb, na = api._anim_glb('PG1/PG1D.PCK', 'interceptor.vk', m['anims'], 'escape')
+        magic, ver, total = struct.unpack_from('<III', glb, 0)
+        jl = struct.unpack_from('<I', glb, 12)[0]
+        gj = _json.loads(glb[20:20 + jl])
+        assert magic == 0x46546C67 and ver == 2 and total == len(glb)
+        assert na == len(m['anims']) == len(gj['animations']) and len(gj['images']) >= 2
     print(f"tests passed ({n} files round-tripped, {len(ts)} menu textures, {nworld} level geometries, {nsnd} sounds, {nanim} animations)")
 
 

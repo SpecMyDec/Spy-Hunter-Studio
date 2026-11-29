@@ -8,6 +8,7 @@ share the model's stem:  <stem>.vk, <stem>_pieces.vk (destroyed parts),
 source paths (vehicles/enemies/... etc.), so they can be copied as they are; their
 textures come from the source level's XX.PCK.
 """
+import re
 import struct
 
 from . import hitpoints, models, vk, vkstream
@@ -49,16 +50,42 @@ def has_type(d, model):
 
 def import_type(dst_d, dst_t, src_d, src_t, model):
     """Copy a type's objects (and the textures they use) from one level into another.
-    Returns (new D.PCK, new XX.PCK, [copied object names])."""
-    if has_type(dst_d, model):
-        return dst_d, dst_t, []
+    Only what the level lacks is copied, so a type copied in by an older version that
+    missed a dependency gets it on the next save. Returns (new D.PCK, new XX.PCK,
+    [copied object names])."""
     sp, _ = vkstream.split(src_d)
     idx = type_pieces(src_d, model)
     if not idx:
         raise KeyError(f'{model} is not in the source level')
-    copied = [sp[i] for i in idx]
-    # textures used by the copied models (by their exact names, as the models name them)
+
+    def base_of(p):
+        return (p.path or '').replace(chr(92), '/').split('/')[-1].lower()
+    # models the type's models name (the 18-wheeler's debris model boat_piece.vk, ...):
+    # copy those the level lacks too, or the game fails looking them up while loading
     sms = models.models_in(src_d)
+    have = {base_of(p) for p in vkstream.split(dst_d)[0] if p.cls in ('vkModel', 'vkJointAnimation')}
+    have |= {n.lower() for n in models.models_in(dst_d)}
+    by_base = {}
+    for i, p in enumerate(sp):
+        if p.cls in ('vkModel', 'vkJointAnimation'):
+            by_base.setdefault(base_of(p), i)
+    idx = set(idx)
+    todo = list(idx)
+    while todo:
+        i = todo.pop()
+        for m in re.finditer(rb'([A-Za-z0-9_./\\-]+\.vk(?:anim)?)\x00', sp[i].body):
+            base = m.group(1).decode('latin1').replace(chr(92), '/').split('/')[-1].lower()
+            j = by_base.get(base)
+            if j is None or j in idx or base.endswith('_ext.vk'):
+                continue
+            idx.add(j)
+            todo.append(j)
+    family = {base_of(sp[i]) for i in idx}         # the type's objects and everything they name
+    idx = {i for i in idx if base_of(sp[i]) not in have}
+    if not idx:
+        return dst_d, dst_t, []
+    copied = [sp[i] for i in sorted(idx)]          # the source level's order: dependencies first
+    # textures used by the copied models (by their exact names, as the models name them)
     texnames = []
     for p in copied:
         if p.cls != 'vkModel':
@@ -71,10 +98,13 @@ def import_type(dst_d, dst_t, src_d, src_t, model):
         for part in (r['parts'] if r else []):
             if part['tex'] and part['tex'] not in texnames:
                 texnames.append(part['tex'])
-    # objects go in front of the first prop list (with the other models)
+    # objects go in front of the first prop list (with the other models), and in front of
+    # any of the family already there: a model has to come after the models it names
     dp, tail = vkstream.split(dst_d)
     ext_starts = {o.start for n, o in models.models_in(dst_d).items() if n.lower().endswith('_ext.vk')}
     at = next((i for i, o in enumerate(vk.objects(dst_d)) if o.start in ext_starts), len(dp))
+    at = min([at] + [i for i, p in enumerate(dp)
+                     if p.cls in ('vkModel', 'vkJointAnimation') and base_of(p) in family])
     for k, p in enumerate(copied):
         q = vkstream.Piece()
         q.cls, q.name, q.body, q.path, q.data_off = p.cls, p.name, p.body, p.path, p.data_off

@@ -76,7 +76,7 @@ async function loadModel(name) {
   const ticket = (M.loadTicket = (M.loadTicket || 0) + 1);
   setStatus('Loading ' + name + '…');
   let d;
-  try { d = await call('anim_model', M.src, name); } finally { setStatus(''); }
+  try { d = await call('anim_model', modelSrc(name), name); } finally { setStatus(''); }
   if (ticket !== M.loadTicket) return;      // another model was picked meanwhile
   clearModel();
   const texCache = {};
@@ -125,7 +125,7 @@ async function loadModel(name) {
     const covered = new Set();
     M.base = [];
     for (const i of order) {
-      const a = await call('anim_data', M.src, i);
+      const a = await animCall(i);
       if (ticket !== M.loadTicket) return;
       for (const tr of tracksFor(a.joints)) if (!covered.has(tr.node)) { covered.add(tr.node); M.base.push(tr); }
     }
@@ -134,6 +134,15 @@ async function loadModel(name) {
   frameModel();
   renderAnimList();
   if (fit.length) selectAnim(fit[0], false); else renderAnimBar();
+}
+function modelSrc(name) {
+  if (M.src !== 'ALL') return M.src;
+  const m = M.cat.models.find(x => x.name === name);
+  return m ? m.src : M.src;
+}
+function animCall(i) {        // anim_data for catalog id i
+  const a = M.cat.anims[i];
+  return M.src === 'ALL' ? call('anim_data', a.src, a.li) : call('anim_data', M.src, i);
 }
 function tracksFor(joints) {
   const byKey = {};
@@ -175,7 +184,7 @@ function frameModel() {
 /* ---------------------------------------------------------------- animation */
 async function selectAnim(i, play = true) {
   M.animIdx = i;
-  const a = await call('anim_data', M.src, i);
+  const a = await animCall(i);
   const fr = a.frames || [0, 0];
   const frames = Math.max(1, fr[1] - fr[0]);
   if (!M.rig) return;
@@ -248,7 +257,7 @@ function renderModelList() {
   document.getElementById('mdlCount').textContent = `${M.cat.models.length} models · ${M.cat.anims.length} animations`;
   for (const m of items) {
     box.append(el('div', { class: 'aurow' + (m.name === M.model ? ' sel' : ''), onclick: () => loadModel(m.name) },
-      el('span', { class: 'grow' }, m.label),
+      el('span', { class: 'grow' }, m.label, m.level && M.src === 'ALL' ? el('span', { class: 'dim small' }, '  · ' + m.level) : null),
       m.anims.length ? el('span', { class: 'badge' }, `▶ ${m.anims.length}`) : null,
       el('span', { class: 'dim small' }, `${m.verts}`)));
   }
@@ -270,8 +279,29 @@ function renderAnimList() {
 function renderAnimBar() {
   const on = !!M.anim;
   document.getElementById('mdlAnimName').textContent = on ? `${M.anim.name}  ·  moves ${M.anim.hit} of ${M.anim.joints} parts` : 'No animation';
-  ['mdlPlay', 'mdlSlider', 'mdlSpeed', 'mdlRestart'].forEach(id => document.getElementById(id).disabled = !on);
+  ['mdlPlay', 'mdlSlider', 'mdlSpeed', 'mdlRestart', 'mdlExpOne'].forEach(id => document.getElementById(id).disabled = !on);
+  const fit = (M.cat && M.model && (M.cat.models.find(m => m.name === M.model) || {}).anims) || [];
+  document.getElementById('mdlExpModel').disabled = !fit.length;
+  document.getElementById('mdlExpAll').disabled = !(M.cat && M.cat.models.some(m => m.anims.length));
   updatePlayBtn(); syncSlider();
+}
+async function exportAnim(which) {
+  if (!M.model) return;
+  setStatus('Exporting…');
+  let r;
+  const local = which === 'all' || M.src !== 'ALL' ? which : M.cat.anims[which].li;
+  try { r = await call('anim_export', modelSrc(M.model), M.model, local); } finally { setStatus(''); }
+  if (!r || r.cancelled) return;
+  if (r.error) return toast(r.error, true);
+  toast(`Saved ${r.anims} animation${r.anims === 1 ? '' : 's'} with the model: ${r.path}`);
+}
+async function exportEvery() {
+  setStatus('Exporting every animated model of every level…');
+  let r;
+  try { r = await call('anim_export_every', null); } finally { setStatus(''); }
+  if (!r || r.cancelled) return;
+  if (r.error) return toast(r.error, true);
+  toast(`Saved ${r.files} models with ${r.anims} animations to ${r.path}` + (r.failed && r.failed.length ? ` (${r.failed.length} failed: ${r.failed[0]})` : ''), !!(r.failed && r.failed.length));
 }
 function updatePlayBtn() { document.getElementById('mdlPlay').textContent = M.playing ? '❚❚ Pause' : '▶ Play'; }
 function syncSlider() {
@@ -296,7 +326,9 @@ async function initModelsPage() {
   initViewer();
   const r = await call('anim_sources');
   const sel = document.getElementById('mdlSrc');
+  sel.append(el('option', { value: 'ALL' }, 'All levels (every model)'));
   for (const s of r.sources) sel.append(el('option', { value: s.id }, s.label));
+  sel.value = r.sources[0].id;
   sel.addEventListener('change', () => loadSource(sel.value));
   document.getElementById('mdlSearch').addEventListener('input', e => { M.q = e.target.value; renderModelList(); });
   document.getElementById('mdlOnlyAnim').addEventListener('change', e => { M.onlyAnimated = e.target.checked; renderModelList(); });
@@ -313,7 +345,28 @@ async function initModelsPage() {
   document.getElementById('mdlFrame').addEventListener('click', () => M.rig && frameModel());
   document.getElementById('mdlRest').addEventListener('click', () => { M.anim = null; M.animIdx = -1; M.playing = false; applyAnim(); renderAnimList(); renderAnimBar(); });
   document.getElementById('mdlMode').addEventListener('change', () => { if (M.rig) updatePose(); });
+  document.getElementById('mdlExpOne').addEventListener('click', () => { if (M.animIdx >= 0) exportAnim(M.animIdx); });
+  document.getElementById('mdlExpModel').addEventListener('click', () => exportAnim('all'));
+  document.getElementById('mdlExpAll').addEventListener('click', exportEvery);
   await loadSource(sel.value);
 }
+function stepAnim(dir) {
+  const fit = (M.cat && M.model && (M.cat.models.find(m => m.name === M.model) || {}).anims) || [];
+  if (!fit.length) return;
+  const k = fit.indexOf(M.animIdx);
+  const n = k < 0 ? (dir > 0 ? 0 : fit.length - 1) : Math.min(fit.length - 1, Math.max(0, k + dir));
+  if (fit[n] === M.animIdx) return;
+  selectAnim(fit[n]).then(() => {
+    const row = document.querySelector('#mdlAnims .aurow.sel');
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  });
+}
+window.addEventListener('keydown', e => {
+  const page = document.getElementById('page-models');
+  if (!page || !page.classList.contains('active')) return;
+  if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+  if (e.key === 'ArrowDown') { e.preventDefault(); stepAnim(1); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); stepAnim(-1); }
+});
 pageInit.models = initModelsPage;
 window.MDL = { M, loadSource, loadModel, selectAnim };

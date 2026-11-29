@@ -9,7 +9,7 @@ import urllib.parse
 
 import numpy as np
 
-from . import animations, audio, models, typemodels
+from . import animations, audio, models, texture, typemodels
 from .project import LEVELS
 
 
@@ -76,6 +76,11 @@ class _AudioServer:
 
 
 class MediaMixin:
+
+    def _file_dialog(self, kind, save_filename='', file_types=()):
+        """pywebview file dialog that also works on Linux / macOS (see dialogs.py)."""
+        from . import dialogs
+        return dialogs.file_dialog(self._win, kind, save_filename, file_types)
     # ================================================================ audio
     def _mpk(self):
         if getattr(self, '_mpk_cache', None) is None:
@@ -138,7 +143,7 @@ class MediaMixin:
             d, ents = self._mpk()
             e = ents[i]
             fn = _safe_name(e.name.split('/')[-1].rsplit('.', 1)[0]) + '.wav'
-            r = self._win.create_file_dialog(webview.SAVE_DIALOG, save_filename=fn, file_types=('WAV audio (*.wav)',))
+            r = self._file_dialog(webview.FileDialog.SAVE, save_filename=fn, file_types=('WAV audio (*.wav)',))
             if not r:
                 return {'cancelled': True}
             out = r if isinstance(r, str) else r[0]
@@ -151,7 +156,7 @@ class MediaMixin:
     def audio_export_all(self):
         import webview
         try:
-            r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+            r = self._file_dialog(webview.FileDialog.FOLDER)
             if not r:
                 return {'cancelled': True}
             root = os.path.join(r if isinstance(r, str) else r[0], 'Spy Hunter audio')
@@ -178,7 +183,7 @@ class MediaMixin:
         import webview
         try:
             if path is None:
-                r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=('WAV audio (*.wav)',))
+                r = self._file_dialog(webview.FileDialog.OPEN, file_types=('WAV audio (*.wav)',))
                 if not r:
                     return {'cancelled': True}
                 path = r if isinstance(r, str) else r[0]
@@ -222,7 +227,12 @@ class MediaMixin:
 
     def anim_catalog(self, src):
         """Models of one archive, its animations, and which animations fit which model
-        (an animation fits when every joint it drives is a named node of the model)."""
+        (an animation fits when every joint it drives is a named node of the model).
+        src 'ALL': every archive merged - each model once (from the archive where it has
+        the most animations) with 'src'; animations get global ids 'i' plus their own
+        archive 'src' and index there 'li'."""
+        if src == 'ALL':
+            return self._anim_catalog_all()
         try:
             if not hasattr(self, '_cat'):
                 self._cat = {}
@@ -271,6 +281,32 @@ class MediaMixin:
                 mlist.sort(key=lambda m: (not m['anims'], m['label'].lower()))
                 self._cat[src] = {'models': mlist, 'anims': alist}
             return self._cat[src]
+        except Exception as ex:     # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            return {'error': str(ex)}
+
+    def _anim_catalog_all(self):
+        try:
+            if 'ALL' in getattr(self, '_cat', {}):
+                return self._cat['ALL']
+            anims, best = [], {}
+            for s in self._model_sources():
+                c = self.anim_catalog(s['id'])
+                if c.get('error'):
+                    continue
+                base = len(anims)
+                level = s['label'].split(' (')[0]
+                for a in c['anims']:
+                    anims.append({**a, 'i': base + a['i'], 'src': s['id'], 'li': a['i'], 'level': level})
+                for m in c['models']:
+                    g = [base + i for i in m['anims']]
+                    cur = best.get(m['name'])
+                    if cur is None or len(g) > len(cur['anims']):
+                        best[m['name']] = {**m, 'anims': g, 'src': s['id'], 'level': level}
+            mlist = sorted(best.values(), key=lambda m: (not m['anims'], m['label'].lower()))
+            self._cat['ALL'] = {'models': mlist, 'anims': anims}
+            return self._cat['ALL']
         except Exception as ex:     # noqa: BLE001
             import traceback
             traceback.print_exc()
@@ -339,6 +375,121 @@ class MediaMixin:
             import traceback
             traceback.print_exc()
             return {'error': str(ex)}
+
+    # ---------------------------------------------------------------- animation export
+    def _anim_glb(self, src, model, idxs, mode_anim=None):
+        """GLB bytes of `model` with the animations idxs (catalog indices). The base pose
+        uses every animation that fits the model, like the viewer."""
+        from . import gltfexport
+        rig = self.anim_model(src, model)
+        if rig.get('error'):
+            raise RuntimeError(rig['error'])
+
+        def dec(s, t):
+            return np.frombuffer(base64.b64decode(s), t)
+        parts = [{'pos': dec(p['pos'], '<f4'), 'uv': dec(p['uv'], '<f4'), 'idx': dec(p['idx'], '<u4'),
+                  'tex': p['tex'], 'node': p['node'], 'rest': p['rest'], 'wheel': p['wheel']} for p in rig['parts']]
+        cat = self.anim_catalog(src)
+        fit = next((m['anims'] for m in cat['models'] if m['name'] == model), [])
+        d, _ts = self._archive(src)
+        all_anims = animations.anims_in(d)
+
+        def pack(i):
+            a = all_anims[i]
+            return {'name': animations.short(a.path or a.name), 'frames': list(a.extra), 'joints': a.joints}
+        texs = self._tex_pngs(src, {p['tex'] for p in parts if p['tex']})
+        return gltfexport.build_glb({'parts': parts, 'nodes': rig['nodes']}, [pack(i) for i in idxs], texs,
+                                    rig.get('alpha', {}), name=typemodels.base(model), mode_anim=mode_anim,
+                                    base_anims=[pack(i) for i in fit])
+
+    def _tex_pngs(self, src, wanted):
+        """Full-size PNG of each wanted texture (the model's own archive, then its level's)."""
+        out = {}
+        tex_src = next((s['tex'] for s in self._model_sources() if s['id'] == src), src)
+        for arc in (tex_src, src):
+            d, ts = self._archive(arc)
+            byname = {}
+            for t in ts:
+                byname.setdefault(typemodels.base(t.name).lower(), t)
+            for tn in wanted:
+                k = typemodels.base(tn).lower()
+                if k in byname and k not in out:
+                    bio = io.BytesIO()
+                    texture.to_image(d, byname[k]).save(bio, 'PNG')
+                    out[k] = bio.getvalue()
+        return out
+
+    def anim_export(self, src, model, which):
+        """Save the model with one animation (which = catalog index) or all of its
+        animations (which = 'all') as a .glb."""
+        import webview
+        try:
+            cat = self.anim_catalog(src)
+            fit = next((m['anims'] for m in cat['models'] if m['name'] == model), [])
+            if which == 'all':
+                idxs, label = list(fit), 'all animations'
+                mode_anim = 'escape' if len(fit) > 1 else None      # every part of a multi-mode vehicle
+            else:
+                idxs = [int(which)]
+                label = re.sub(r'\.vkanim$', '', cat['anims'][idxs[0]]['name'], flags=re.I)
+                mode_anim = None
+            fn = _safe_name(f"{re.sub(r'\.vk$', '', typemodels.base(model), flags=re.I)} - {label}.glb")
+            r = self._file_dialog(webview.FileDialog.SAVE, save_filename=fn, file_types=('glTF binary (*.glb)',))
+            if not r:
+                return {'cancelled': True}
+            path = r if isinstance(r, str) else r[0]
+            if not path.lower().endswith('.glb'):
+                path += '.glb'
+            data, n = self._anim_glb(src, model, idxs, mode_anim)
+            with open(path, 'wb') as f:
+                f.write(data)
+            return {'ok': True, 'path': path, 'anims': n}
+        except Exception as ex:     # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            return {'error': str(ex)}
+
+    def anim_export_every(self, src=None):
+        """Every animated model with all of its animations, one .glb each, into a new
+        'Spy Hunter animations' folder: one subfolder per archive (every level and the
+        menus), or only `src` when given."""
+        import webview
+        try:
+            r = self._file_dialog(webview.FileDialog.FOLDER)
+            if not r:
+                return {'cancelled': True}
+            root = os.path.join(r if isinstance(r, str) else r[0], 'Spy Hunter animations')
+            srcs = [s for s in self._model_sources() if src is None or s['id'] == src]
+            tot = {'ok': True, 'path': root, 'files': 0, 'anims': 0, 'failed': []}
+            for s in srcs:
+                res = self._export_every(s['id'], os.path.join(root, _safe_name(s['label'])))
+                tot['files'] += res['files']
+                tot['anims'] += res['anims']
+                tot['failed'] += res['failed']
+            return tot
+        except Exception as ex:     # noqa: BLE001
+            import traceback
+            traceback.print_exc()
+            return {'error': str(ex)}
+
+    def _export_every(self, src, root):
+        os.makedirs(root, exist_ok=True)
+        cat = self.anim_catalog(src)
+        files = clips = 0
+        failed = []
+        for m in cat['models']:
+            if not m['anims']:
+                continue
+            try:
+                data, n = self._anim_glb(src, m['name'], list(m['anims']), 'escape' if len(m['anims']) > 1 else None)
+            except Exception as ex:     # noqa: BLE001
+                failed.append(f"{m['name']}: {ex}")
+                continue
+            with open(os.path.join(root, _safe_name(re.sub(r'\.vk$', '', typemodels.base(m['name']), flags=re.I) + '.glb')), 'wb') as f:
+                f.write(data)
+            files += 1
+            clips += n
+        return {'ok': True, 'path': root, 'files': files, 'anims': clips, 'failed': failed}
 
     def anim_data(self, src, i):
         try:
@@ -465,7 +616,7 @@ class MediaMixin:
             d = self._p.read(path)
             ob = dict(images.find(d))[int(index)]
             px, _ = images.decode(d, ob)
-            r = self._win.create_file_dialog(webview.SAVE_DIALOG, save_filename=ob.name.replace('.vki', '.png'), file_types=('PNG image (*.png)',))
+            r = self._file_dialog(webview.FileDialog.SAVE, save_filename=ob.name.replace('.vki', '.png'), file_types=('PNG image (*.png)',))
             if not r:
                 return {'cancelled': True}
             out = r if isinstance(r, str) else r[0]
@@ -481,7 +632,7 @@ class MediaMixin:
         from . import images
         try:
             if file is None:
-                r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.webp)',))
+                r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.webp)',))
                 if not r:
                     return {'cancelled': True}
                 file = r if isinstance(r, str) else r[0]

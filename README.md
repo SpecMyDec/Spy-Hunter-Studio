@@ -6,18 +6,18 @@ The Studio only reads your original ISO. Your edits are kept as separate modded 
 
 ## Download
 
-Get `Spy-Hunter-Studio-1.0.0.zip` from [Releases](../../releases), unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit). On first start, point it at your Spy Hunter (USA) ISO in Build & Play. No game files are included.
+Get `Spy-Hunter-Studio-1.3.0.zip` from [Releases](../../releases), unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit). On Linux or macOS, run it from source (see below). On first start, point it at your Spy Hunter (USA) ISO in Build & Play. No game files are included.
 
 ## What it does
 
 | Page | What you can edit |
 |---|---|
-| **Levels: Map** | Top-down map of every mission. Drag enemies, traffic, targets, weapons and mines, waypoint gates, effects and their trigger points; edit any field; add, duplicate and delete objects; multi-select (Ctrl/Shift). Story and 2-player versions, the random-traffic list and the effect budgets. Every vehicle type in the game can be used in every level: one a level doesn't ship is copied in when you save. |
+| **Levels: Map** | Top-down map of every mission. Drag enemies, traffic, targets, weapons and mines, waypoint gates, effects and their trigger points; edit any field; add, duplicate and delete objects; multi-select (Ctrl/Shift). Story and 2-player versions, the traffic list and the effect budgets. Every vehicle type in the game can be used in every level, as traffic or as an enemy: when you save, a vehicle the level doesn't ship is copied in (with every model it needs) and added to the level's traffic list, which is what lets it spawn. The Proving Grounds, which ship without a traffic list, get one. |
 | **Levels: 3D** | The real level with textures, sky, water, props and vehicle/target models. Click picks: Objects, Surfaces (move/rotate/scale/delete/duplicate/copy-paste geometry between levels, change texture and collision type), Props, Water (paint water cells), or All. Collision view, collision shapes, OBJ export/import for Blender. |
 | **Resize level** | Make a whole level bigger or smaller (for example x2). Road, collision, water, props, every object (spawns, triggers, gates), the AI driving lines and the level-intro camera move together, so everything stays in its place. Sizes are measured against the original, and Revert level puts it back. |
 | **Levels: Library** | Every model from every level. Place any of them as a prop or bake it into the scenery with collision; textures come along. |
-| **Models & Animations** | Every model in a 3D viewer with textures and wheels, with the animations that drive it (spy car to boat/bike, guns, rockets, weapons-van ramp...). |
-| **Textures** | Browse every texture, export PNG (one or all), replace from PNG (one or a folder). |
+| **Models & Animations** | Every model in a 3D viewer with textures and wheels, with the animations that drive it (spy car to boat/bike, guns, rockets, weapons-van ramp...); one level or all levels at once, Up/Down to step through the animations. **Export** a model with its textures and one or all of its animations as `.glb` (opens in Blender), or every animated model of every level at once. |
+| **Textures** | Browse the textures of one archive or of the whole game, export PNG (one or all), replace from PNG (one or a folder). |
 | **Audio** | All 359 sounds: music, voice and effects. Play, export WAV, replace from any WAV (converted to the sound's own format). |
 | **Screens** | The 9 full-screen pictures (loading, title and legal screens): export PNG, replace from any picture. |
 | **Mission Text** | Titles, briefings and objectives of the 14 missions in all 5 languages, plus a search of the other texts in the program. |
@@ -28,7 +28,7 @@ Get `Spy-Hunter-Studio-1.0.0.zip` from [Releases](../../releases), unzip it anyw
 
 ## Running from source
 
-Needs Python 3.14 on Windows.
+Needs Python 3.14 (Windows, Linux or macOS).
 
 ```
 python -m venv .venv
@@ -44,6 +44,18 @@ cd app
 ```
 
 The audio decoder `app\native\shaudio.dll` is included; `app\native\build.bat` rebuilds it with the Visual Studio 2022 Build Tools. It uses tables from [vgmstream](https://github.com/vgmstream/vgmstream) (license in `app\native\VGMSTREAM-COPYING.txt`).
+
+### Linux and macOS
+
+```
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python app/SpyHunter_Studio.py
+```
+
+- pywebview needs a GUI backend: GTK (on Debian/Ubuntu `sudo apt install python3-gi gir1.2-webkit2-4.1`, then create the venv with `--system-site-packages`) or Qt (`.venv/bin/pip install "pywebview[qt]"`).
+- Music and voice need the audio codec built for your system. With a C compiler installed (e.g. `gcc`) the Studio builds it by itself the first time, into `~/.cache/spy-hunter-studio`, or run `app/native/build.sh`.
+- File dialogs accept upper- and lower-case names and always offer *All files*, so a PCSX2 AppImage or `pcsx2-qt` binary can be picked; if no dialog can open, install `zenity` or `kdialog`, or type the paths into the boxes on Home.
 
 ## Format notes
 

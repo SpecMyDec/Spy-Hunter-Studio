@@ -95,7 +95,11 @@ class Project:
         mp = self.mod_path(disc_path)
         if isinstance(data, str):
             data = data.encode('latin1')
-        if data == self.read(disc_path, original=True):
+        try:
+            orig = self.read(disc_path, original=True)
+        except FileNotFoundError:          # a file the disc does not have (added at build)
+            orig = None
+        if data == orig:
             if os.path.isfile(mp):
                 os.remove(mp)
             return False
@@ -147,8 +151,17 @@ class Project:
 
     def list_dir(self, folder):
         pre = folder.upper().rstrip('/') + '/'
-        return sorted(e.name for e in self.iso().files() if e.path.upper().startswith(pre)
-                      and '/' not in e.path[len(pre):])
+        names = {e.name for e in self.iso().files() if e.path.upper().startswith(pre)
+                 and '/' not in e.path[len(pre):]}
+        # files the Studio adds to the disc (e.g. a Proving Grounds traffic list)
+        mdir = os.path.join(self.mods, folder.rstrip('/'))
+        if os.path.isdir(mdir):
+            names |= {n for n in os.listdir(mdir) if os.path.isfile(os.path.join(mdir, n)) and not n.endswith('.tmp')}
+        return sorted(names)
+
+    def is_added(self, disc_path):
+        """A modded file the original disc does not have."""
+        return self.iso().get(disc_path) is None
 
     # ------------------------------------------------------------ levels
     def level_files(self, code, mp=False):

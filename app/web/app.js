@@ -67,16 +67,22 @@ function showPage(name) {
 
 /* ================================================================ build / play */
 async function build() {
+  // the build only uses saved files: an open level with unsaved edits is saved first
+  let saved = '';
+  if (LV.dirty && LV.data) {
+    await saveLevel();
+    saved = `Saved your changes to ${LV.data.code}${LV.data.mp ? ' (2-player)' : ''} first.\n`;
+  }
   showPage('build');
   const log = $('#buildLog');
-  log.textContent = 'Starting…';
+  log.textContent = saved + 'Starting…';
   $$('#btnBuild,#btnBuild2').forEach(b => b.disabled = true);
   try {
     await call('build_start');
     for (;;) {
       await new Promise(r => setTimeout(r, 500));
       const j = await call('build_status');
-      log.textContent = j.log.join('\n');
+      log.textContent = saved + j.log.join('\n');
       if (j.done) { toast(j.error ? 'Build failed' : 'Modded ISO built', !!j.error); break; }
     }
   } finally { $$('#btnBuild,#btnBuild2').forEach(b => b.disabled = false); }
@@ -426,6 +432,13 @@ async function saveLevel() {
   refreshState();
   let msg = r.changed.length ? 'Saved: ' + r.changed.join(', ') : 'Saved (matches the original, so nothing is modded)';
   if (r.imported && r.imported.length) msg += ' · copied in from other levels: ' + r.imported.map(([t, src]) => `${t} (${src})`).join(', ');
+  if (r.npc_added && r.npc_added.length) {
+    msg += ' · added to the traffic list so they can spawn: ' + r.npc_added.map(([t, n]) => `${t} ×${n}`).join(', ');
+    const d = await call('level_load', LV.data.code, LV.data.mp);     // the list may be new (Proving Grounds)
+    LV.data.files = d.files;
+    LV.npc = d.npc ? d.npc.map(x => ({ ...x })) : null;
+    renderNpc();
+  }
   toast(msg);
   if (r.imported && r.imported.length && window.V3D) V3D.levelChanged();
 }
@@ -434,8 +447,8 @@ async function saveLevel() {
 function renderNpc() {
   const box = $('#npcTable'); box.innerHTML = '';
   if (!LV.npc) {
-    box.append(el('p', { class: 'dim' }, 'This level has no random-traffic list, and the game never loads one for it (the program only reads NPC.TXT for the other levels).'),
-      el('p', { class: 'hint' }, 'You can still put traffic here: on the Objects tab choose Add \u2192 Traffic. Each one is a civilian vehicle that drives from where you place it.'),
+    box.append(el('p', { class: 'dim' }, 'This level ships without a traffic list (the game normally never loads one for the Proving Grounds).'),
+      el('p', { class: 'hint' }, 'Put traffic here on the Objects tab (Add \u2192 Traffic). When you save, the Studio creates the list for you and patches the game so it reads it; without one, placed vehicles never appear.'),
       el('button', { onclick: () => { document.querySelector('#sideTabs [data-tab="objs"]').click(); $('#addKind').value = 'Traffic'; } }, 'Add traffic as an object\u2026'));
     $('#npcAdd').disabled = true;
     return;
@@ -737,6 +750,7 @@ async function initTextures() {
   const arcs = await call('tex_archives');
   const sel = $('#texArc'); sel.innerHTML = '';
   const nice = Object.fromEntries(STATE.levels.map(l => [l.code, l.name]));
+  sel.append(el('option', { value: 'ALL' }, 'All archives (every texture in the game)'));
   for (const a of arcs) {
     const [dir, file] = a.path.split('/');
     let label = a.path;
@@ -764,6 +778,8 @@ async function initTextures() {
 }
 async function loadTexArchive(path) {
   TEX.path = path; TEX.thumbs = {}; TEX.sel = -1;
+  $('#texRevert').disabled = path === 'ALL';
+  $('#texRevert').title = path === 'ALL' ? 'Pick one archive to revert it' : '';
   $('#texGrid').innerHTML = '<p class="dim">Loading…</p>';
   const r = await call('tex_list', path);
   TEX.items = r.items;
@@ -783,21 +799,22 @@ function renderTexGrid() {
   const q = $('#texSearch').value.toLowerCase(), g = $('#texGrid'); g.innerHTML = '';
   const frag = document.createDocumentFragment();
   for (const t of TEX.items) {
-    if (q && !t.full.toLowerCase().includes(q)) continue;
-    frag.append(el('div', { class: 'tx' + (t.i === TEX.sel ? ' sel' : ''), 'data-i': t.i, title: t.full, onclick: () => { TEX.sel = t.i; $$('.tx').forEach(x => x.classList.toggle('sel', +x.dataset.i === t.i)); renderTexInfo(); } },
+    if (q && !t.full.toLowerCase().includes(q) && !(t.arc && t.arc.toLowerCase().includes(q))) continue;
+    frag.append(el('div', { class: 'tx' + (t.i === TEX.sel ? ' sel' : ''), 'data-i': t.i, title: t.arc ? `${t.full}\n${t.arc}` : t.full, onclick: () => { TEX.sel = t.i; $$('.tx').forEach(x => x.classList.toggle('sel', +x.dataset.i === t.i)); renderTexInfo(); } },
       el('div', { class: 'im' }, el('img', { src: TEX.thumbs[t.i] || 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' })),
-      el('div', { class: 'nm' }, t.name), el('div', { class: 'sz' }, `${t.w}×${t.h} ${t.fmt}`)));
+      el('div', { class: 'nm' }, t.name), el('div', { class: 'sz' }, `${t.w}×${t.h} ${t.fmt}` + (t.arc ? ` · ${t.arc.split('/')[0]}` : ''))));
   }
   g.append(frag);
 }
 async function renderTexInfo() {
   const box = $('#texInfo'); box.innerHTML = '';
-  if (TEX.sel < 0) { box.append(el('p', { class: 'dim' }, `${TEX.items.length} textures in ${TEX.path}. Pick one to preview, export or replace it.`)); return; }
+  if (TEX.sel < 0) { box.append(el('p', { class: 'dim' }, TEX.path === 'ALL' ? `${TEX.items.length} textures in every archive of the game. Type in the filter to find one by name or level (e.g. PG1); pick one to preview, export or replace it. Export all writes one folder per archive, and Import folder reads that layout back.` : `${TEX.items.length} textures in ${TEX.path}. Pick one to preview, export or replace it.`)); return; }
   const t = TEX.items[TEX.sel];
   const big = el('div', { class: 'big' }, el('img', { src: TEX.thumbs[t.i] || '' }));
   box.append(el('h2', {}, t.name), big,
     el('dl', {}, el('dt', {}, 'Size'), el('dd', {}, `${t.w} × ${t.h}`), el('dt', {}, 'Format'), el('dd', {}, fmtName(t.fmt)),
-      el('dt', {}, 'Mip levels'), el('dd', {}, t.mips), el('dt', {}, 'Source path'), el('dd', {}, t.full)),
+      el('dt', {}, 'Mip levels'), el('dd', {}, t.mips), el('dt', {}, 'Source path'), el('dd', {}, t.full),
+      ...(t.arc ? [el('dt', {}, 'Archive'), el('dd', {}, t.arc)] : [])),
     el('div', { class: 'row gap', style: 'margin-top:10px' },
       el('button', { onclick: async () => { const r = await call('tex_export', TEX.path, t.i); if (!r.cancelled) toast('Saved ' + r.saved); } }, 'Export PNG…'),
       el('button', { class: 'primary', onclick: () => importTex(t.i) }, 'Replace with image…')),
@@ -817,7 +834,17 @@ async function importTex(i) {
 async function boot() {
   API = window.pywebview.api;
   $$('nav a').forEach(a => a.addEventListener('click', () => showPage(a.dataset.page)));
-  $$('[data-browse]').forEach(b => b.addEventListener('click', async () => applyState(await call('browse', b.dataset.browse))));
+  $$('[data-browse]').forEach(b => b.addEventListener('click', async () => {
+    const r = await call('browse', b.dataset.browse);
+    if (r && r.error) return toast(r.error + ' (you can also type or paste the path into the box)', true);
+    applyState(r);
+  }));
+  // the paths can also be typed or pasted (Enter or leaving the box saves)
+  $$('[data-setting]').forEach(inp => inp.addEventListener('change', async () => {
+    const r = await call('set_setting', inp.dataset.setting, inp.value);
+    if (r && r.error) { toast(r.error, true); refreshState(); return; }
+    applyState(r); toast('Saved');
+  }));
   $('#btnRevertAll').addEventListener('click', async () => {
     if (!confirm('Revert every modded file to the original?')) return;
     applyState(await call('revert_all')); LV.data && loadLevel(); DMG.data && loadDamage(); TGT.data && loadTargets(); TEX.path && loadTexArchive(TEX.path);
