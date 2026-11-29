@@ -34,6 +34,7 @@ let STATE = null;
 function applyState(s) {
   STATE = s;
   $('#setIso').value = s.settings.iso || '';
+  if (s.engine && $('#engineInfo')) $('#engineInfo').textContent = 'Running on ' + s.engine;
   $('#setPcsx2').value = s.settings.pcsx2 || '';
   $('#setOut').value = s.settings.out_iso || '';
   const st = $('#isoStatus');
@@ -877,4 +878,33 @@ async function boot() {
 }
 window.addEventListener('error', e => { try { API && API.log(`${e.message} @ ${e.filename}:${e.lineno}`); } catch (_) {} });
 window.addEventListener('unhandledrejection', e => { try { API && API.log('promise: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason)); } catch (_) {} });
-window.addEventListener('pywebviewready', boot);
+// Start once the Python bridge is there. On Windows 'pywebviewready' fires after this
+// script has run; on Linux (WebKitGTK / Qt) it can fire BEFORE, and then the listener
+// never runs and no button works - so also check right away and keep polling.
+let BOOTED = false;
+function bridgeReady() {
+  const a = window.pywebview && window.pywebview.api;
+  return !!(a && typeof a.state === 'function');
+}
+function tryBoot() {
+  if (BOOTED || !bridgeReady()) return BOOTED;
+  BOOTED = true;
+  boot().catch(e => {
+    console.error(e);
+    try { API && API.log('boot: ' + (e.stack || e.message || e)); } catch (_) {}
+    toast('Start-up error: ' + (e.message || e), true);
+  });
+  return true;
+}
+window.addEventListener('pywebviewready', tryBoot);
+if (!tryBoot()) {
+  const t0 = Date.now();
+  const poll = setInterval(() => {
+    if (tryBoot()) { clearInterval(poll); return; }
+    if (Date.now() - t0 > 15000) {
+      clearInterval(poll);
+      const t = document.getElementById('toast');
+      if (t) { t.textContent = 'The Studio could not connect to its Python back end, so the buttons cannot work. Start it from a terminal to see the error (Linux: a pywebview GUI backend, GTK or Qt, must be installed).'; t.className = 'show err'; }
+    }
+  }, 100);
+}

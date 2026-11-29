@@ -7,6 +7,17 @@
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
+<script>
+/* ES5 on purpose: if the web engine is too old for the Studio's scripts (e.g. the Windows
+   build under Wine falling back to Internet Explorer), say so instead of showing dead buttons. */
+(function () {
+  try { new Function('async function f(){ let a = () => 1; await a(); }'); } catch (e) {
+    document.write('<div style="position:fixed;z-index:99999;left:0;right:0;top:0;padding:14px 18px;background:#7a2020;color:#fff;font:14px sans-serif">'
+      + 'This web engine is too old for Spy Hunter Studio, so its buttons cannot work. '
+      + 'Under Wine/Proton install the Microsoft Edge WebView2 Runtime, or on Linux run the Studio from source (see the README on GitHub).</div>');
+  }
+})();
+</script>
 <header id="top">
   <div class="brand"><span class="logo">◆</span> Spy Hunter Studio <span class="ver" id="ver"></span></div>
   <div class="topstatus" id="topstatus"></div>
@@ -41,6 +52,7 @@
       <div class="setrow"><label>PCSX2 program</label><input id="setPcsx2" data-setting="pcsx2" title="Browse, or type / paste the path and press Enter" placeholder="PCSX2 program (pcsx2-qt.exe, AppImage, ...)"><button data-browse="pcsx2">Browse…</button></div>
       <div class="setrow"><label>Modded ISO (output)</label><input id="setOut" data-setting="out_iso" title="Browse, or type / paste the path and press Enter" placeholder="Where to write the modded ISO"><button data-browse="out_iso">Browse…</button></div>
       <div id="isoStatus" class="status"></div>
+      <div id="engineInfo" class="dim small" style="margin-top:6px"></div>
     </div>
     <div class="card">
       <h2>Modded files <span class="count" id="modCount"></span></h2>

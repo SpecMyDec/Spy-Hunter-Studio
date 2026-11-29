@@ -6,7 +6,7 @@ The Studio only reads your original ISO. Your edits are kept as separate modded 
 
 ## Download
 
-Get `Spy-Hunter-Studio-1.3.0.zip` from [Releases](../../releases), unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit). On Linux or macOS, run it from source (see below). On first start, point it at your Spy Hunter (USA) ISO in Build & Play. No game files are included.
+Get `Spy-Hunter-Studio-1.3.1.zip` from [Releases](../../releases), unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit). On Linux or macOS, run it from source (see below). On first start, point it at your Spy Hunter (USA) ISO in Build & Play. No game files are included.
 
 ## What it does
 

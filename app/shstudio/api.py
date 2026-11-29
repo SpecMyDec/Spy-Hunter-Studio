@@ -57,9 +57,15 @@ class Api(MediaMixin):
             self._p.iso()
         except Exception as e:
             ok, msg = False, str(e)
+        try:
+            import platform
+            import webview
+            engine = f'{platform.system()} - {webview.renderer or "?"}'
+        except Exception:      # noqa: BLE001
+            engine = ''
         return {'settings': s, 'iso_ok': ok, 'iso_msg': msg,
                 'levels': [{'code': c, 'name': n} for c, n in LEVELS],
-                'modded': self._p.modded_files(), 'workspace': self._p.root}
+                'modded': self._p.modded_files(), 'workspace': self._p.root, 'engine': engine}
 
     @safe
     def set_setting(self, key, value):
