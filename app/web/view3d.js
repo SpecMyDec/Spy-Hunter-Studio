@@ -1,0 +1,1311 @@
+/* Spy Hunter Studio - 3D level view/editor (three.js r160).
+   Works in game coordinates directly (Z up). Shares the level state (LV, blocks,
+   selection) with the 2D map in app.js.
+
+   Click picks: Objects (spawns/targets...), Surfaces (level geometry), Water (paint cells).
+   Keys in the view: G move, R rotate, Shift+S scale, F frame, Del delete, Ctrl+D duplicate,
+   Ctrl+Z / Ctrl+Y undo/redo (geometry), Ctrl+C / Ctrl+V copy/paste surfaces,
+   Enter places a preview (library model / collision shape), Esc cancels. WASD/QE fly. */
+import * as THREE from 'three';
+import { OrbitControls } from './OrbitControls.js';
+import { TransformControls } from './TransformControls.js';
+
+const V = {
+  inited: false, visible: false, key: null, loading: false,
+  renderer: null, scene: null, camera: null, controls: null, gizmo: null,
+  world: new THREE.Group(), markers: new THREE.Group(), track: new THREE.Group(),
+  props: new THREE.Group(), waterG: new THREE.Group(),
+  groups: [], data: null,
+  pickMode: 'objects', snap: true,
+  show: { models: true, props: true, water: true, coll: false, track: true },
+  selField: -1,
+  sel: new Map(),            // surface mesh id -> {gi, start, n}
+  highlight: null, gizmoTarget: new THREE.Object3D(), M0: null,
+  keys: new Set(), clock: new THREE.Clock(), dirtyMarkers: true,
+  mdl: null, templates: {}, texLoader: null, texCache: {},
+  waterData: null, waterDirty: new Set(), brush: 1,
+  placing: null,             // {kind:'shape'|'model', obj, args}
+  lib: null, busy: false,
+};
+
+const SURF_COLORS = {
+  '0': 0x9aa4ac, '2': 0x6f6f78, '3': 0xb5653d, '4': 0x4f8fbf, '5': 0xc9a35a, '6': 0x5fae4f, '7': 0x8a5a2b,
+  '8': 0xa58d6a, '9': 0xb0b040, '11': 0xd8c7a0, '12': 0x3fb5a5, '13': 0x7a7a8a, '14': 0x9a8f80, '15': 0xd06fd0,
+  '16': 0x6fa0d0, '17': 0x705080, '-1': 0x2050ff, '-2': 0xff3040,
+};
+
+/* ---------------------------------------------------------------- setup */
+function init() {
+  const host = document.getElementById('view3d');
+  const r = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+  r.setPixelRatio(window.devicePixelRatio || 1);
+  r.setClearColor(0x6f8fb0);
+  host.append(r.domElement);
+  V.renderer = r;
+  V.scene = new THREE.Scene();
+  V.scene.fog = new THREE.Fog(0x6f8fb0, 1500, 6000);
+  V.scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+  const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(0.4, -0.6, 1); V.scene.add(sun);
+  V.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 20000);
+  V.camera.up.set(0, 0, 1);
+  V.camera.position.set(0, -300, 200);
+  V.controls = new OrbitControls(V.camera, r.domElement);
+  V.controls.enableDamping = true;
+  V.controls.dampingFactor = 0.15;
+  V.controls.screenSpacePanning = false;
+  V.controls.maxPolarAngle = Math.PI * 0.98;
+  V.scene.add(V.world, V.track, V.markers, V.props, V.waterG, V.gizmoTarget);
+  V.gizmo = new TransformControls(V.camera, r.domElement);
+  V.gizmo.setSize(0.9);
+  V.gizmo.addEventListener('dragging-changed', e => { V.controls.enabled = !e.value; onGizmoDrag(e.value); });
+  V.gizmo.addEventListener('objectChange', onGizmoChange);
+  V.scene.add(V.gizmo);
+  V.texLoader = new THREE.TextureLoader();
+
+  new ResizeObserver(resize).observe(host);
+  let down = null, painting = false;
+  r.domElement.addEventListener('pointerdown', e => {
+    down = [e.clientX, e.clientY];
+    if (V.pickMode === 'water' && e.button === 0 && !V.gizmo.axis) { painting = true; V.controls.enabled = false; paintWater(e); }
+  });
+  r.domElement.addEventListener('pointermove', e => { if (painting) paintWater(e); });
+  window.addEventListener('pointerup', e => {
+    if (painting) { painting = false; V.controls.enabled = true; return; }
+    if (e.target !== r.domElement) return;
+    if (!down || Math.abs(e.clientX - down[0]) + Math.abs(e.clientY - down[1]) > 4 || e.button !== 0) return;
+    if (V.gizmo.dragging || V.gizmo.axis) return;
+    pick(e);
+  });
+  r.domElement.addEventListener('dblclick', e => {
+    const hit = raycastWorld(e);
+    if (hit) focusOn(hit.point, null);
+  });
+  r.domElement.tabIndex = 0;
+  r.domElement.addEventListener('keydown', onKey);
+  r.domElement.addEventListener('keyup', e => V.keys.delete(e.key.toLowerCase()));
+  r.domElement.addEventListener('blur', () => V.keys.clear());
+  V.inited = true;
+  loop();
+}
+
+function onKey(e) {
+  const k = e.key.toLowerCase();
+  const surf = V.pickMode === 'surfaces';
+  const mine = () => { e.preventDefault(); e.stopPropagation(); };
+  if (e.ctrlKey && k === 'a') { mine(); if (!selectAll3d()) selectAllObjects(); return; }
+  if (e.ctrlKey && k === 'z') { mine(); if (surf) worldEdit('undo', {}); return; }
+  if (e.ctrlKey && (k === 'y' || (e.shiftKey && k === 'z'))) { mine(); if (surf) worldEdit('redo', {}); return; }
+  if (e.ctrlKey && k === 'c' && surf) { mine(); copySel(); return; }
+  if (e.ctrlKey && k === 'v' && surf) { mine(); pasteClip(); return; }
+  if (e.ctrlKey && k === 'd' && surf) { mine(); if (V.sel.size) worldEdit('duplicate', { ids: [...V.sel.keys()], offset: [10, 0, 0] }); return; }
+  if (k === 'delete' && surf) { mine(); deleteSel(); return; }
+  if (V.pickMode === 'props' && V.propSel && V.propSel.size > 1 && k === 'delete') { mine(); deleteManyProps(); return; }
+  if (V.pickMode === 'props' && V.selProp && k === 'delete') { mine(); deleteProp(); return; }
+  if (V.pickMode === 'props' && V.selProp && e.ctrlKey && k === 'd') { mine(); duplicateProp(); return; }
+  if (k === 'escape') { mine(); if (V.placing) cancelPlacing(); else if (surf) { clearSurfaceSel(); renderWorldTab(); } else V.gizmo.detach(); return; }
+  if (k === 'enter' && V.placing) { mine(); commitPlacing(); return; }
+  if (k === 'g' && !e.ctrlKey) { V.gizmo.setMode('translate'); return; }
+  if (k === 'r' && !e.ctrlKey) { setRotate(); return; }
+  if (k === 's' && e.shiftKey) { V.gizmo.setMode('scale'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true; return; }
+  if (k === 'f') { frameSelection(); return; }
+  if (['w', 'a', 's', 'd', 'q', 'e', 'shift'].includes(k)) V.keys.add(k);
+}
+function setRotate() {
+  V.gizmo.setMode('rotate');
+  const objOnly = V.pickMode === 'objects' && !V.placing;    // objects turn only around Z (heading)
+  V.gizmo.showX = !objOnly; V.gizmo.showY = !objOnly; V.gizmo.showZ = true;
+}
+
+function resize() {
+  const host = document.getElementById('view3d');
+  const w = host.clientWidth, h = host.clientHeight;
+  if (!w || !h) return;
+  V.renderer.setSize(w, h, false);
+  V.renderer.domElement.style.width = w + 'px';
+  V.renderer.domElement.style.height = h + 'px';
+  V.camera.aspect = w / h;
+  V.camera.updateProjectionMatrix();
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (!V.visible) return;
+  const dt = Math.min(0.1, V.clock.getDelta());
+  fly(dt);
+  if (V.dirtyMarkers) { V.dirtyMarkers = false; buildMarkers(); }
+  V.controls.update();
+  if (V.sky) V.sky.position.copy(V.camera.position);
+  V.renderer.render(V.scene, V.camera);
+}
+
+function fly(dt) {
+  if (!V.keys.size) return;
+  const dist = V.camera.position.distanceTo(V.controls.target);
+  const sp = Math.max(40, dist) * (V.keys.has('shift') ? 3 : 1) * dt;
+  const fwd = new THREE.Vector3(); V.camera.getWorldDirection(fwd); fwd.z = 0; fwd.normalize();
+  const right = new THREE.Vector3().crossVectors(fwd, V.camera.up).normalize();
+  const mv = new THREE.Vector3();
+  if (V.keys.has('w')) mv.add(fwd);
+  if (V.keys.has('s')) mv.sub(fwd);
+  if (V.keys.has('d')) mv.add(right);
+  if (V.keys.has('a')) mv.sub(right);
+  if (V.keys.has('e')) mv.z += 1;
+  if (V.keys.has('q')) mv.z -= 1;
+  if (!mv.lengthSq()) return;
+  mv.normalize().multiplyScalar(sp);
+  V.camera.position.add(mv); V.controls.target.add(mv);
+}
+
+/* ---------------------------------------------------------------- helpers */
+const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+const rowsOf = m => { const e = m.elements; return [[e[0], e[1], e[2], e[3]], [e[4], e[5], e[6], e[7]], [e[8], e[9], e[10], e[11]], [e[12], e[13], e[14], e[15]]]; };
+const fromRows = rows => new THREE.Matrix4().fromArray(rows.flat());   // our row-vector matrix -> three
+function setStatus(s) { const e = document.getElementById('v3status'); if (e) { e.textContent = s; e.style.display = s ? '' : 'none'; } }
+function texture(dataUrl, key) {
+  if (!dataUrl) return null;
+  if (V.texCache[key]) return V.texCache[key];
+  const t = V.texLoader.load(dataUrl);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping; t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return (V.texCache[key] = t);
+}
+function disposeGroup(g, keepShared = false) {
+  for (const c of [...g.children]) {
+    g.remove(c);
+    if (keepShared) continue;
+    c.traverse(o => {
+      o.geometry && o.geometry.dispose();
+      if (o.material) (Array.isArray(o.material) ? o.material : [o.material]).forEach(m => m.dispose());
+    });
+  }
+}
+
+/* ---------------------------------------------------------------- level load */
+async function loadLevel(force = false) {
+  const key = `${LV.data.code}:${LV.data.mp}`;
+  if ((V.key === key && !force) || V.loading) return;
+  V.loading = true;
+  const keepCam = V.key === key;
+  setStatus('Loading level geometry…');
+  try {
+    const d = await call('level_geometry', LV.data.code, LV.data.mp);
+    buildWorld(d);
+    if (V.key !== key) {
+      V.texCache = {};
+      buildTrack();
+      setStatus('Loading models and water…');
+      const [m, w] = await Promise.all([call('level_models', LV.data.code, LV.data.mp), call('level_water', LV.data.code, LV.data.mp)]);
+      V.mdl = m; V.templates = {}; V.waterData = w; V.waterDirty.clear();
+      buildProps(); buildWater(); buildSky();
+    }
+    V.key = key;
+    V.dirtyMarkers = true;
+    if (!keepCam) frameAll();
+    setStatus('');
+    renderWorldTab();
+  } finally { V.loading = false; }
+}
+
+function buildWorld(d) {
+  disposeGroup(V.world);
+  V.groups = [];
+  V.sel.clear(); updateHighlight();
+  for (const g of d.groups) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(b64(g.pos)), 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(b64(g.uv)), 2));
+    geo.setAttribute('color', new THREE.BufferAttribute(new Uint8Array(b64(g.col)), 4, true));
+    geo.setIndex(new THREE.BufferAttribute(new Uint32Array(b64(g.idx)), 1));
+    geo.computeBoundingSphere();
+    const m = d.materials[g.mat];
+    const tn = (m.textures[0] || '').split('/').pop().toLowerCase();
+    const map = texture(d.textures[tn], 'w:' + tn);
+    const mat = new THREE.MeshBasicMaterial({ map, vertexColors: true, side: THREE.DoubleSide, alphaTest: map && d.alpha[tn] === 'cut' ? 0.35 : 0 });
+    if (map && d.alpha[tn] === 'blend') { mat.transparent = true; mat.depthWrite = false; mat.alphaTest = 0.02; mat.polygonOffset = true; mat.polygonOffsetFactor = -1; }
+    if (!map && tn) { mat.transparent = true; mat.opacity = 0.3; mat.depthWrite = false; }
+    const surf = String(m.surface);
+    const cmat = new THREE.MeshBasicMaterial({ color: SURF_COLORS[surf] ?? 0xaaaaaa, vertexColors: true, side: THREE.DoubleSide,
+      transparent: m.surface < 0, opacity: m.surface === -1 ? 0.25 : (m.surface === -2 ? 0.55 : 1), depthWrite: m.surface >= 0 });
+    const mesh = new THREE.Mesh(geo, V.show.coll ? cmat : mat);
+    mesh.userData = { group: V.groups.length, mat, cmat };
+    V.world.add(mesh);
+    V.groups.push({ mesh, ranges: g.meshes, mat: g.mat });
+  }
+  V.data = d;
+  delete V.data.groups;
+}
+
+function buildTrack() {
+  disposeGroup(V.track);
+  const mat = new THREE.LineBasicMaterial({ color: 0x4a6aff, transparent: true, opacity: 0.8, depthTest: false });
+  for (const s of LV.data.splines) {
+    const g = new THREE.BufferGeometry().setFromPoints(s.map(p => new THREE.Vector3(p[0], p[1], p[2] + 1.5)));
+    const l = new THREE.Line(g, mat); l.renderOrder = 1; V.track.add(l);
+  }
+  V.track.visible = V.show.track;
+}
+
+/* ---------------------------------------------------------------- models */
+function makeTemplate(name, src) {
+  const pk = src.models ? src.models[name] : src;
+  if (!pk) return null;
+  const grp = new THREE.Group();
+  for (const p of pk.parts) {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(b64(p.pos)), 3));
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(b64(p.uv)), 2));
+    geo.setIndex(new THREE.BufferAttribute(new Uint32Array(b64(p.idx)), 1));
+    geo.computeVertexNormals();   // the stored s8 normals give random dark triangles
+    geo.computeBoundingSphere();
+    const map = texture(src.textures[p.tex], 'm:' + p.tex);
+    const mat = new THREE.MeshLambertMaterial({ map, color: map ? 0xffffff : 0xb0b8c0, side: THREE.DoubleSide,
+      alphaTest: map && src.alpha[p.tex] ? 0.35 : 0 });
+    if (/invisible/.test(p.tex)) { mat.transparent = true; mat.opacity = 0; mat.depthWrite = false; }
+    grp.add(new THREE.Mesh(geo, mat));
+  }
+  return grp;
+}
+function template(name) {
+  if (!(name in V.templates)) V.templates[name] = V.mdl ? makeTemplate(name, V.mdl) : null;
+  return V.templates[name];
+}
+function modelsFor(b) {
+  if (!V.mdl) return [];
+  const t = getField(b, 'Type');
+  return (t && V.mdl.types[`${b.kind}|${t}`]) || [];
+}
+function buildSky() {
+  if (V.sky) { V.scene.remove(V.sky); V.sky = null; }
+  if (!V.mdl || !V.mdl.sky) return;
+  const t = makeTemplate('__sky__', V.mdl);
+  t.traverse(o => {
+    if (!o.material) return;
+    const m = new THREE.MeshBasicMaterial({ map: o.material.map, side: THREE.DoubleSide, depthTest: false, depthWrite: false, fog: false });
+    o.material.dispose(); o.material = m; o.renderOrder = -10;
+  });
+  V.sky = t; V.scene.add(t);
+}
+function buildProps() {
+  disposeGroup(V.props, true);
+  if (!V.mdl) return;
+  for (const inst of V.mdl.instances) {
+    const t = template(inst.model);
+    if (!t) continue;
+    const o = t.clone();
+    o.matrixAutoUpdate = false;
+    o.matrix.copy(fromRows(inst.m));
+    o.userData = { prop: inst };
+    V.props.add(o);
+  }
+  V.props.visible = V.show.props;
+}
+
+/* ---------------------------------------------------------------- water */
+function buildWater() {
+  disposeGroup(V.waterG);
+  if (!V.waterData) return;
+  const cell = V.waterData.cell || 16;
+  V.waterData.bodies.forEach((w, bi) => {
+    if (!w.maskArr) w.maskArr = new Uint8Array(b64(w.mask));
+    const pos = [];
+    for (let j = 0; j < w.H; j++) for (let i = 0; i < w.W; i++) {
+      if (!w.maskArr[j * w.W + i]) continue;
+      const x0 = i * cell, y0 = j * cell, x1 = x0 + cell, y1 = y0 + cell;
+      pos.push(x0, y0, 0, x1, y0, 0, x1, y1, 0, x0, y0, 0, x1, y1, 0, x0, y1, 0);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+    const [r, g, b, a] = w.color;
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(r * 0.55, g * 0.75, Math.min(1, b * 1.15)), transparent: true,
+      opacity: Math.min(0.85, Math.max(0.45, a * 0.75)), side: THREE.DoubleSide, depthWrite: false });
+    const mesh = new THREE.Mesh(geo, mat);
+    mesh.matrixAutoUpdate = false; mesh.matrix.copy(fromRows([w.m.slice(0, 4), w.m.slice(4, 8), w.m.slice(8, 12), w.m.slice(12, 16)]));
+    mesh.renderOrder = 2; mesh.userData = { water: bi };
+    V.waterG.add(mesh);
+    if (V.pickMode === 'water') {   // grid outline of the editable area
+      const box = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(w.W * cell, w.H * cell).translate(w.W * cell / 2, w.H * cell / 2, 0)),
+        new THREE.LineBasicMaterial({ color: 0x9fe8ff }));
+      box.matrixAutoUpdate = false; box.matrix.copy(mesh.matrix); V.waterG.add(box);
+    }
+  });
+  V.waterG.visible = V.show.water || V.pickMode === 'water';
+}
+function paintWater(e) {
+  if (!V.waterData) return;
+  setRay(e);
+  const cell = V.waterData.cell || 16;
+  let best = null;
+  V.waterData.bodies.forEach((w, bi) => {
+    const M = fromRows([w.m.slice(0, 4), w.m.slice(4, 8), w.m.slice(8, 12), w.m.slice(12, 16)]);
+    const inv = M.clone().invert();
+    const o = ray.ray.origin.clone().applyMatrix4(inv), d = ray.ray.direction.clone().transformDirection(inv);
+    if (Math.abs(d.z) < 1e-6) return;
+    const t = -o.z / d.z; if (t <= 0) return;
+    const p = o.add(d.multiplyScalar(t));
+    const i = Math.floor(p.x / cell), j = Math.floor(p.y / cell);
+    if (i < 0 || j < 0 || i >= w.W || j >= w.H) return;
+    const dist = t;
+    if (!best || dist < best.dist) best = { bi, i, j, dist };
+  });
+  if (!best) return;
+  const w = V.waterData.bodies[best.bi];
+  const val = e.altKey ? 0 : 1, r = (V.brush - 1) / 2;
+  let changed = false;
+  for (let j = best.j - r; j <= best.j + r; j++) for (let i = best.i - r; i <= best.i + r; i++) {
+    if (i < 0 || j < 0 || i >= w.W || j >= w.H) continue;
+    if (w.maskArr[j * w.W + i] !== val) { w.maskArr[j * w.W + i] = val; changed = true; }
+  }
+  if (changed) { V.waterDirty.add(best.bi); buildWater(); renderWorldTab(); }
+}
+async function saveWater() {
+  for (const bi of V.waterDirty) {
+    const w = V.waterData.bodies[bi];
+    let s = ''; w.maskArr.forEach(c => s += String.fromCharCode(c));
+    await call('water_save', LV.data.code, bi, btoa(s));
+  }
+  V.waterDirty.clear(); refreshState(); renderWorldTab(); toast('Water saved');
+}
+
+/* ---------------------------------------------------------------- object markers */
+const GEO = {
+  ball: new THREE.SphereGeometry(2.6, 14, 10),
+  cone: new THREE.ConeGeometry(2.2, 7, 12),
+  box: new THREE.BoxGeometry(3, 3, 3),
+  pin: new THREE.CylinderGeometry(0.25, 0.25, 1, 6).rotateX(Math.PI / 2).translate(0, 0, 0.5),
+};
+const matCache = {};
+function colMat(hex, sel) {
+  const k = hex + (sel ? 's' : '');
+  return matCache[k] || (matCache[k] = new THREE.MeshBasicMaterial({ color: sel ? 0xffffff : hex, depthTest: !sel, transparent: sel }));
+}
+const selBoxMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false, transparent: true });
+
+function buildMarkers() {
+  for (const c of [...V.markers.children]) { V.markers.remove(c); if (c.userData.own) c.geometry.dispose(); }
+  if (!LV.data) return;
+  const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5 });
+  LV.blocks.forEach((b, bi) => {
+    if (LV.hidden.has(dispKind(b))) return;
+    const sel = LV.multi.has(bi);
+    const col = new THREE.Color(blockColor(b)).getHex();
+    let main = null, L = null, R = null;
+    b.fields.forEach((f, fi) => {
+      if (!POINT_KEYS.includes(f[0])) return;
+      const p = parseXYZ(f[1]); if (!p) return;
+      const v = new THREE.Vector3(p[0], p[1], p[2] || 0);
+      let m = null;
+      if (f[0] === 'XYZ') {
+        main = v;
+        const hpr = parseXYZ(getField(b, 'HPR'));
+        const names = V.show.models ? modelsFor(b) : [];
+        if (names.length && names.every(n => template(n))) {
+          m = new THREE.Group();
+          for (const n of names) m.add(template(n).clone());
+          m.position.copy(v);
+          if (hpr) m.rotation.z = hpr[0] * Math.PI / 180;
+          m.traverse(o => { o.userData = { bi, fi }; });
+          if (sel) {
+            const bx = new THREE.Box3().setFromObject(m);
+            const h = new THREE.Box3Helper(bx); h.material = selBoxMat; h.userData = { line: true, own: true }; V.markers.add(h);
+          }
+        } else if (hpr && b.kind !== 'Target' && b.kind !== 'Pfx') {
+          m = new THREE.Mesh(GEO.cone, colMat(col, sel));
+          m.position.copy(v).add(new THREE.Vector3(0, 0, 2));
+          m.rotation.z = hpr[0] * Math.PI / 180;   // cone points +Y at heading 0
+        } else {
+          m = new THREE.Mesh(GEO.ball, colMat(col, sel));
+          m.position.copy(v).add(new THREE.Vector3(0, 0, 2));
+        }
+      } else if (/Trig/.test(f[0])) {
+        m = new THREE.Mesh(GEO.box, colMat(col, sel)); m.scale.setScalar(sel ? 1 : 0.7);
+        m.position.copy(v).add(new THREE.Vector3(0, 0, 2));
+      } else {
+        m = new THREE.Mesh(GEO.ball, colMat(col, sel)); m.scale.setScalar(0.7);
+        m.position.copy(v).add(new THREE.Vector3(0, 0, 2));
+        if (f[0] === 'LeftXYZ') L = v; if (f[0] === 'RightXYZ') R = v;
+      }
+      m.userData = { bi, fi };
+      if (sel) m.renderOrder = 5;
+      V.markers.add(m);
+      if (!(m instanceof THREE.Group)) {
+        const pole = new THREE.Mesh(GEO.pin, colMat(col, false));
+        pole.position.copy(v); pole.scale.set(1, 1, 2); pole.userData = { bi, fi };
+        V.markers.add(pole);
+      }
+    });
+    const pts = [];
+    if (L && R) pts.push([L, R]);
+    if (sel && main) b.fields.forEach(f => { if (/Trig|EXYZ/.test(f[0])) { const p = parseXYZ(f[1]); if (p) pts.push([main, new THREE.Vector3(p[0], p[1], p[2] || 0)]); } });
+    for (const [a, c] of pts) {
+      const g = new THREE.BufferGeometry().setFromPoints([a.clone().setZ(a.z + 2), c.clone().setZ(c.z + 2)]);
+      const l = new THREE.Line(g, (L && R && a === L) ? new THREE.LineBasicMaterial({ color: col }) : lineMat);
+      l.userData = { line: true, own: true }; V.markers.add(l);
+    }
+  });
+  placeGizmo();
+}
+
+/* ---------------------------------------------------------------- picking */
+const ray = new THREE.Raycaster();
+function setRay(e) {
+  const r = V.renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((e.clientX - r.left) / r.width) * 2 - 1, -((e.clientY - r.top) / r.height) * 2 + 1), V.camera);
+}
+function raycastWorld(e) {
+  setRay(e);
+  const h = ray.intersectObjects(V.world.children, false);
+  return h[0] || null;
+}
+function pick(e) {
+  if (V.placing) return;
+  dropEverything();
+  setRay(e);
+  if (V.allMode) {
+    // whatever is nearest under the cursor: an object marker, a prop or a surface
+    const cands = [];
+    const hm = V.markers.visible ? ray.intersectObjects(V.markers.children.filter(c => !c.userData.line), true)[0] : null;
+    if (hm && hm.object.userData.bi !== undefined) cands.push(['objects', hm.distance - 3]);   // markers win close calls
+    const hp = V.props.visible ? ray.intersectObjects(V.props.children, true)[0] : null;
+    if (hp) cands.push(['props', hp.distance]);
+    const hs = ray.intersectObjects(V.world.children, false)[0];
+    if (hs) cands.push(['surfaces', hs.distance]);
+    cands.sort((a, b) => a[1] - b[1]);
+    const want = cands.length ? cands[0][0] : V.pickMode;
+    if (want !== V.pickMode) switchSub(want);
+  }
+  if (V.pickMode === 'objects') {
+    const hits = ray.intersectObjects(V.markers.children.filter(c => !c.userData.line), true);
+    if (hits.length) {
+      const { bi, fi } = hits[0].object.userData;
+      if (bi === undefined) return;
+      V.selField = fi;
+      if (e.ctrlKey || e.shiftKey || e.metaKey) { select(bi, false, 'toggle'); V.dirtyMarkers = true; return; }
+      if (LV.sel !== bi) { if (LV.multi.has(bi)) { LV.sel = bi; renderObjList(); renderEditor(); updateSelInfo(); V.dirtyMarkers = true; } else select(bi); }
+      else V.dirtyMarkers = true;
+      return;
+    }
+    if (LV.sel >= 0 && !(e.ctrlKey || e.shiftKey)) { select(-1); V.gizmo.detach(); }
+    return;
+  }
+  if (V.pickMode === 'props') {
+    const h = ray.intersectObjects(V.props.children, true)[0];
+    let o = h && h.object;
+    while (o && !o.userData.prop) o = o.parent;
+    if (o && (e.ctrlKey || e.shiftKey) && V.propSel) {
+      if (V.propSel.has(o)) V.propSel.delete(o); else V.propSel.add(o);
+      if (V.selProp && !V.propSel.has(V.selProp)) V.propSel.add(V.selProp);
+      showPropSel(); return;
+    }
+    selectProp(o || null);
+    return;
+  }
+  if (V.pickMode !== 'surfaces') return;
+  const hit = ray.intersectObjects(V.world.children, false)[0];
+  const add = e.shiftKey || e.ctrlKey;
+  if (!hit) { if (!add) { clearSurfaceSel(); renderWorldTab(); } return; }
+  const gi = hit.object.userData.group;
+  const G = V.groups[gi];
+  const vi = hit.object.geometry.index.getX(hit.faceIndex * 3);
+  const r = G.ranges.find(([, s, n]) => vi >= s && vi < s + n);
+  if (!r) return;
+  if (!add) V.sel.clear();
+  if (add && V.sel.has(r[0])) V.sel.delete(r[0]); else V.sel.set(r[0], { gi, start: r[1], n: r[2] });
+  updateHighlight();
+  renderWorldTab();
+}
+
+/* ---------------------------------------------------------------- props (placed _ext models) */
+function selectProp(o) {
+  if (V.propBox) { V.scene.remove(V.propBox); V.propBox = null; }
+  clearPropBoxes();
+  V.propSel = new Set(o ? [o] : []);
+  V.selProp = o;
+  if (!o) { V.gizmo.detach(); renderWorldTab(); return; }
+  const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
+  o.matrix.decompose(p, q, s);
+  V.gizmoTarget.position.copy(p); V.gizmoTarget.quaternion.copy(q); V.gizmoTarget.scale.copy(s);
+  V.gizmo.attach(V.gizmoTarget);
+  V.propBox = new THREE.BoxHelper(o, 0xffd23f); V.propBox.material.depthTest = false; V.propBox.renderOrder = 10;
+  V.scene.add(V.propBox);
+  renderWorldTab();
+}
+async function commitProp(Wcol) {
+  const o = V.selProp; if (!o) return;
+  const inst = o.userData.prop;
+  await call('prop_transform', LV.data.code, LV.data.mp, inst.moff, inst.twin, rowsOf(Wcol));
+  inst.m = rowsOf(o.matrix);
+  refreshState(); renderWorldTab();
+}
+function hideProp() {
+  const o = V.selProp; if (!o) return;
+  const p = new THREE.Vector3().setFromMatrixPosition(o.matrix);
+  const W = new THREE.Matrix4().makeTranslation(p.x, p.y, p.z).multiply(new THREE.Matrix4().makeScale(0.001, 0.001, 0.001)).multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+  o.matrix.premultiply(W); o.updateMatrixWorld(true);
+  commitProp(W).then(() => { toast('Prop hidden (shrunk to nothing). Undo by scaling it back up or reverting the D.PCK file on Home.'); selectProp(null); });
+}
+
+async function deleteProp() {
+  const o = V.selProp; if (!o) return;
+  const inst = o.userData.prop;
+  await call('prop_delete', LV.data.code, LV.data.mp, inst.moff);
+  selectProp(null); await loadLevel(true); refreshState(); renderWorldTab();
+  toast('Prop deleted');
+}
+async function duplicateProp() {
+  const o = V.selProp; if (!o) return;
+  const inst = o.userData.prop;
+  const box = new THREE.Box3().setFromObject(o);
+  const w = Math.max(2, (box.max.x - box.min.x) * 1.2);
+  await call('prop_duplicate', LV.data.code, LV.data.mp, inst.moff, [w, 0, 0]);
+  selectProp(null); await loadLevel(true); refreshState(); renderWorldTab();
+  toast('Prop duplicated (placed beside the original)');
+}
+
+/* ---------------------------------------------------------------- All mode, select all, multi props */
+function switchSub(m) { window.V3D._switch(m); }
+function selectAll3d() {
+  if (!V.visible) return false;
+  if (V.allMode) { selectEverything(); return true; }
+  if (V.pickMode === 'objects') { selectAllObjects(); V.dirtyMarkers = true; return true; }
+  if (V.pickMode === 'surfaces') {
+    V.sel.clear();
+    V.groups.forEach((G, gi) => { for (const r of G.ranges) V.sel.set(r[0], { gi, start: r[1], n: r[2] }); });
+    updateHighlight(); renderWorldTab();
+    toast(`Selected all ${V.sel.size} surfaces`);
+    return true;
+  }
+  if (V.pickMode === 'props') {
+    if (!V.props.visible) { V.show.props = true; V.props.visible = true; }
+    selectProp(null);
+    V.propSel = new Set(V.props.children.filter(o => o.userData.prop));
+    showPropSel();
+    toast(`Selected all ${V.propSel.size} props`);
+    return true;
+  }
+  toast('Nothing to select in Water mode');
+  return true;
+}
+function selectEverything() {
+  selectAllObjects();
+  V.sel.clear();
+  V.groups.forEach((G, gi) => { for (const r of G.ranges) V.sel.set(r[0], { gi, start: r[1], n: r[2] }); });
+  updateHighlight();
+  if (!V.props.visible) { V.show.props = true; V.props.visible = true; }
+  clearPropBoxes(); V.gizmo.detach(); V.selProp = null;
+  V.propSel = new Set(V.props.children.filter(o => o.userData.prop));
+  V.everything = true; V.dirtyMarkers = true;
+  renderWorldTab();
+  toast(`Selected everything: ${LV.multi.size} objects, ${V.sel.size} surfaces, ${V.propSel.size} props`);
+}
+function dropEverything() {
+  if (!V.everything) return;
+  V.everything = false; V.sel.clear(); updateHighlight(); V.propSel = new Set();
+}
+function resizeControls(note) {
+  const cur = (LV.data && LV.data.size) || 1;
+  const f = el('input', { type: 'number', value: cur === 1 ? 2 : cur, min: 0.2, max: 5, step: 0.1, style: 'width:70px' });
+  const both = el('input', { type: 'checkbox' }); both.checked = true;
+  return el('div', {},
+    el('p', { class: cur === 1 ? 'small dim' : 'small' }, cur === 1 ? 'Now: original size' : `Now: x${+cur.toFixed(3)} of the original`),
+    el('div', { class: 'row gap' }, el('label', { class: 'small', title: 'Size compared with the original level: 2 = twice as big, 1 = back to normal' }, 'New size x', f),
+      el('label', { class: 'small' }, both, ' also the 2-player version')),
+    el('p', { class: 'hint' }, note + ' The size is always measured against the original, so pressing it twice does not stack.'),
+    el('button', { class: 'primary', onclick: () => resizeLevel(+f.value, both.checked) }, 'Scale everything'));
+}
+async function resizeLevel(f, both) {
+  if (!(f >= 0.2 && f <= 5)) return toast('Use a size between 0.2 and 5', true);
+  const cur = (LV.data && LV.data.size) || 1;
+  if (Math.abs(f - cur) < 1e-3) return toast(`The level is already x${f}`, true);
+  if (LV.dirty && !confirm('This level has unsaved object changes. Scaling works on the saved files, so those changes will be lost. Continue?')) return;
+  if (!confirm(`Make the whole level x${f} the original size (now x${+cur.toFixed(3)})? Geometry, collision, water, props, every object (spawns, triggers, gates), the AI driving lines and the level-intro camera all move together about the start position. (Proving Grounds: about the world centre, and the target and barrel positions the game program keeps for it are scaled too.) Revert level undoes it.`)) return;
+  setStatus(`Scaling level to x${f}…`);
+  let r;
+  try { r = await call('level_scale', LV.data.code, f, both); } finally { setStatus(''); }
+  if (!r || r.error) return toast((r && r.error) || 'Scaling failed', true);
+  V.everything = false;
+  lvSetDirty(false);
+  const d = await call('level_load', LV.data.code, LV.data.mp);
+  setLevel(d, false); refreshState();
+  toast(`Level is now x${f}: ` + r.report.join('; '));
+}
+function clearPropBoxes() {
+  for (const b of (V.propBoxes || [])) V.scene.remove(b);
+  V.propBoxes = [];
+}
+function showPropSel() {
+  clearPropBoxes();
+  V.gizmo.detach();
+  if (V.propSel.size === 1) { selectProp([...V.propSel][0]); return; }
+  V.selProp = null;
+  for (const o of V.propSel) {
+    const b = new THREE.BoxHelper(o, 0xffd23f); b.material.depthTest = false; b.renderOrder = 10;
+    V.scene.add(b); V.propBoxes.push(b);
+  }
+  renderWorldTab();
+}
+async function deleteManyProps() {
+  const ids = [...V.propSel].map(o => o.userData.prop.moff);
+  if (ids.length > 3 && !confirm(`Delete ${ids.length} props from this level?`)) return;
+  const r = await call('prop_delete_many', LV.data.code, LV.data.mp, ids);
+  selectProp(null); await loadLevel(true); refreshState(); renderWorldTab();
+  toast(`Deleted ${r.deleted} props` + (r.skipped ? ` (${r.skipped} inside groups were left; use Hide all for those)` : ''));
+}
+async function hideManyProps() {
+  const list = [...V.propSel];
+  setStatus(`Hiding ${list.length} props…`);
+  try {
+    for (const o of list) {
+      const p = new THREE.Vector3().setFromMatrixPosition(o.matrix);
+      const W = new THREE.Matrix4().makeTranslation(p.x, p.y, p.z).multiply(new THREE.Matrix4().makeScale(0.001, 0.001, 0.001)).multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+      await call('prop_transform', LV.data.code, LV.data.mp, o.userData.prop.moff, o.userData.prop.twin, rowsOf(W));
+      o.matrix.premultiply(W); o.updateMatrixWorld(true);
+    }
+  } finally { setStatus(''); }
+  selectProp(null); refreshState();
+  toast(`Hid ${list.length} props (shrunk to nothing)`);
+}
+
+/* ---------------------------------------------------------------- surface list */
+function surfaceList() {
+  const all = [];
+  V.groups.forEach((G, gi) => {
+    const m = V.data.materials[G.mat];
+    const tex = (m.textures[0] || '(no texture)').split('/').pop();
+    const surf = V.data.surfaces[m.surface] ?? m.surface;
+    for (const r of G.ranges) all.push({ id: r[0], gi, start: r[1], n: r[2], tex, surf, mat: G.mat, collide: r[3] });
+  });
+  all.sort((a, b) => a.id - b.id);
+  const q = (V.surfQ || '').toLowerCase();
+  const shown = all.filter(x => !q || `${x.id} ${x.tex} ${x.surf}`.toLowerCase().includes(q));
+  const search = el('input', { placeholder: 'Filter by number, texture or collision type\u2026', value: V.surfQ || '' });
+  search.oninput = () => { V.surfQ = search.value; const nb = surfaceList(); V.surfListEl.replaceWith(nb); search.focus(); };
+  const list = el('div', { class: 'objlist surflist' });
+  const LIMIT = 600;
+  for (const x of shown.slice(0, LIMIT)) {
+    list.append(el('div', {
+      class: 'it' + (V.sel.has(x.id) ? ' sel' : ''), title: `material ${x.mat} \u00b7 ${x.n} vertices${x.collide ? '' : ' \u00b7 no collision'}`,
+      onclick: e => {
+        if (e.shiftKey && V.surfAnchor !== undefined) {
+          const a = shown.findIndex(y => y.id === V.surfAnchor), b = shown.findIndex(y => y.id === x.id);
+          const [lo, hi] = a < b ? [a, b] : [b, a];
+          if (!e.ctrlKey) V.sel.clear();
+          for (const y of shown.slice(lo, hi + 1)) V.sel.set(y.id, { gi: y.gi, start: y.start, n: y.n });
+        } else if (e.ctrlKey) {
+          if (V.sel.has(x.id)) V.sel.delete(x.id); else V.sel.set(x.id, { gi: x.gi, start: x.start, n: x.n });
+          V.surfAnchor = x.id;
+        } else {
+          V.sel.clear(); V.sel.set(x.id, { gi: x.gi, start: x.start, n: x.n }); V.surfAnchor = x.id;
+        }
+        updateHighlight(); renderWorldTab();
+      },
+      ondblclick: () => { frameSelection(); },
+    }, el('span', { class: 'k' }, `#${x.id}`), el('span', { class: 't' }, x.tex), el('span', { class: 'dim small', style: 'margin-left:auto' }, `${x.surf}`)));
+  }
+  const sec = section(`All surfaces (${all.length})`, search,
+    el('p', { class: 'hint' }, 'Click selects, Ctrl+click adds, Shift+click selects the range, double-click frames. Ctrl+A selects all.' + (shown.length > LIMIT ? ` Showing the first ${LIMIT} of ${shown.length}; filter to narrow down.` : '')),
+    list);
+  V.surfListEl = sec;
+  return sec;
+}
+
+/* ---------------------------------------------------------------- objects gizmo */
+function selectedPointField() {
+  if (LV.sel < 0) return -1;
+  const b = LV.blocks[LV.sel];
+  if (V.selField >= 0 && b.fields[V.selField] && POINT_KEYS.includes(b.fields[V.selField][0])) return V.selField;
+  const i = b.fields.findIndex(f => f[0] === 'XYZ');
+  return i >= 0 ? i : b.fields.findIndex(f => POINT_KEYS.includes(f[0]));
+}
+function placeGizmo() {
+  if (V.pickMode !== 'objects' || V.placing) return;
+  const fi = selectedPointField();
+  if (fi < 0) { V.gizmo.detach(); return; }
+  const b = LV.blocks[LV.sel];
+  const p = parseXYZ(b.fields[fi][1]);
+  if (!p) { V.gizmo.detach(); return; }
+  if (!V.gizmo.dragging) {
+    V.gizmoTarget.position.set(p[0], p[1], (p[2] || 0) + 2);
+    const hpr = parseXYZ(getField(b, 'HPR'));
+    V.gizmoTarget.rotation.set(0, 0, hpr && b.fields[fi][0] === 'XYZ' ? hpr[0] * Math.PI / 180 : 0);
+    V.gizmoTarget.scale.set(1, 1, 1);
+  }
+  if (V.gizmo.mode === 'scale') V.gizmo.setMode('translate');
+  if (V.gizmo.object !== V.gizmoTarget) V.gizmo.attach(V.gizmoTarget);
+}
+function groundZ(x, y, fromZ) {
+  ray.set(new THREE.Vector3(x, y, fromZ + 400), new THREE.Vector3(0, 0, -1));
+  ray.far = 2000;
+  const h = ray.intersectObjects(V.world.children, false);
+  ray.far = Infinity;
+  if (!h.length) return null;
+  let best = h[0];
+  for (const x of h) if (Math.abs(x.point.z - fromZ) < Math.abs(best.point.z - fromZ)) best = x;
+  return best.point.z;
+}
+function onGizmoDrag(start) {
+  if (V.placing) return;
+  if (V.pickMode === 'props' && V.selProp) {
+    V.gizmoTarget.updateMatrixWorld();
+    if (start) { V.M0 = V.gizmoTarget.matrixWorld.clone(); V.propM0 = V.selProp.matrix.clone(); }
+    else if (V.M0) {
+      const W = V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert());
+      V.M0 = null;
+      commitProp(W).then(() => toast('Prop moved (saved)'));
+    }
+    return;
+  }
+  if (V.pickMode === 'surfaces') {
+    if (start) { V.gizmoTarget.updateMatrixWorld(); V.M0 = V.gizmoTarget.matrixWorld.clone(); }
+    else if (V.M0) commitSurfaceTransform();
+    return;
+  }
+  if (!start) { renderEditor(); renderObjList(); drawMap(); }
+}
+function onGizmoChange() {
+  if (V.placing) return;
+  if (V.pickMode === 'props') {
+    if (V.selProp && V.M0) {
+      V.gizmoTarget.updateMatrixWorld();
+      const W = V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert());
+      V.selProp.matrix.copy(W.multiply(V.propM0)); V.selProp.updateMatrixWorld(true);
+      if (V.propBox) V.propBox.update();
+    }
+    return;
+  }
+  if (V.pickMode === 'surfaces') {
+    if (V.highlight && V.M0) {
+      V.gizmoTarget.updateMatrixWorld();
+      V.highlight.matrix.copy(V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert()));
+    }
+    return;
+  }
+  const fi = selectedPointField(); if (fi < 0) return;
+  const b = LV.blocks[LV.sel];
+  const f = b.fields[fi];
+  if (V.gizmo.mode === 'rotate') {
+    const hf = b.fields.find(x => x[0] === 'HPR');
+    if (hf && f[0] === 'XYZ') {
+      const hpr = parseXYZ(hf[1]) || [0, 0, 0];
+      let h = V.gizmoTarget.rotation.z * 180 / Math.PI;
+      h = ((h + 180) % 360 + 360) % 360 - 180;
+      hf[1] = [h, hpr[1] || 0, hpr[2] || 0].map(fmt6).join(' ');
+      lvSetDirty(true); V.dirtyMarkers = true;
+    }
+    return;
+  }
+  const p = V.gizmoTarget.position;
+  let z = p.z - 2;
+  if (V.snap && V.gizmo.axis && !V.gizmo.axis.includes('Z')) {
+    const gz = groundZ(p.x, p.y, z);
+    if (gz !== null) z = gz;
+  }
+  const old = parseXYZ(f[1]) || [p.x, p.y, z];
+  f[1] = [p.x, p.y, z].map(fmt6).join(' ');
+  if (LV.multi.size > 1) {
+    // the other selected objects follow by the same amount (and this one's other points)
+    const dx = p.x - old[0], dy = p.y - old[1], dz = z - (old[2] || 0);
+    for (const g of b.fields) if (g !== f && POINT_KEYS.includes(g[0])) {
+      const q = parseXYZ(g[1]); if (q) { q[0] += dx; q[1] += dy; if (q.length > 2) q[2] += dz; g[1] = q.map(fmt6).join(' '); }
+    }
+    moveSelectedBy(dx, dy, dz, LV.sel);
+  }
+  lvSetDirty(true);
+  V.dirtyMarkers = true;
+}
+
+/* ---------------------------------------------------------------- surface selection + edits */
+function clearSurfaceSel() { V.everything = false; V.sel.clear(); updateHighlight(); }
+function updateHighlight() {
+  if (V.highlight) { V.scene.remove(V.highlight); V.highlight.geometry.dispose(); V.highlight = null; }
+  if (V.pickMode === 'surfaces' && !V.placing) V.gizmo.detach();
+  if (!V.sel.size) return;
+  const pos = [], idx = [];
+  for (const [, { gi, start, n }] of V.sel) {
+    const src = V.groups[gi].mesh.geometry;
+    const base = pos.length / 3;
+    const pa = src.attributes.position.array;
+    for (let i = start * 3; i < (start + n) * 3; i++) pos.push(pa[i]);
+    const ia = src.index.array;
+    for (let i = 0; i < ia.length; i += 3) {
+      if (ia[i] >= start && ia[i] < start + n) idx.push(ia[i] - start + base, ia[i + 1] - start + base, ia[i + 2] - start + base);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setIndex(idx);
+  geo.computeBoundingBox();
+  const hl = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xffd23f, wireframe: true, depthTest: false, transparent: true, opacity: 0.9 }));
+  hl.renderOrder = 10; hl.matrixAutoUpdate = false;
+  V.scene.add(hl);
+  V.highlight = hl;
+  if (V.pickMode === 'surfaces' && !V.placing) {
+    const c = new THREE.Vector3(); geo.boundingBox.getCenter(c);
+    V.gizmoTarget.position.copy(c); V.gizmoTarget.rotation.set(0, 0, 0); V.gizmoTarget.scale.set(1, 1, 1);
+    V.gizmo.attach(V.gizmoTarget);
+  }
+}
+async function worldEdit(op, args, keepSel = false) {
+  if (V.busy) return;
+  V.busy = true;
+  setStatus('Saving…');
+  try {
+    const r = await call('world_edit', LV.data.code, LV.data.mp, op, args);
+    // the editor may move edited surfaces to the end of the level (material order), so use its new ids
+    const ids = keepSel ? ((r && r.ids && r.ids.length) ? r.ids : [...V.sel.keys()]) : [];
+    await loadLevel(true);
+    if (keepSel) {
+      V.sel.clear();
+      for (const id of ids) for (let gi = 0; gi < V.groups.length; gi++) {
+        const rg = V.groups[gi].ranges.find(x => x[0] === id);
+        if (rg) V.sel.set(id, { gi, start: rg[1], n: rg[2] });
+      }
+      updateHighlight();
+    }
+    refreshState();
+    renderWorldTab();
+    return r;
+  } finally { V.busy = false; setStatus(''); }
+}
+async function commitSurfaceTransform() {
+  V.gizmoTarget.updateMatrixWorld();
+  const W = V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert());
+  V.M0 = null;
+  if (!V.sel.size) return;
+  const e = W.elements;
+  const moved = Math.abs(e[12]) + Math.abs(e[13]) + Math.abs(e[14]) + Math.abs(e[0] - 1) + Math.abs(e[5] - 1) + Math.abs(e[10] - 1) + Math.abs(e[1]) + Math.abs(e[4]);
+  if (moved < 1e-5) return;
+  await worldEdit('transform', { ids: [...V.sel.keys()], matrix: rowsOf(W) }, true);
+  toast('Surfaces transformed (saved, collision rebuilt)');
+}
+function deleteSel() {
+  if (!V.sel.size) return;
+  const n = V.sel.size;
+  worldEdit('delete', { ids: [...V.sel.keys()] }).then(() => toast(`Deleted ${n} surface${n > 1 ? 's' : ''}`));
+}
+function copySel() {
+  if (!V.sel.size) return toast('Select surfaces first', true);
+  V.highlight.geometry.computeBoundingBox();
+  const c = new THREE.Vector3(); V.highlight.geometry.boundingBox.getCenter(c);
+  const clip = { code: LV.data.code, mp: LV.data.mp, ids: [...V.sel.keys()], center: [c.x, c.y, V.highlight.geometry.boundingBox.min.z] };
+  try { localStorage.setItem('shs_clip', JSON.stringify(clip)); } catch (_) {}
+  V.clip = clip;
+  toast(`Copied ${clip.ids.length} surfaces from ${clip.code}. Fly somewhere (any level) and press Ctrl+V.`);
+  renderWorldTab();
+}
+function getClip() {
+  if (V.clip) return V.clip;
+  try { return JSON.parse(localStorage.getItem('shs_clip') || 'null'); } catch (_) { return null; }
+}
+async function pasteClip() {
+  const clip = getClip(); if (!clip) return toast('Nothing copied yet', true);
+  const t = V.controls.target;
+  const gz = groundZ(t.x, t.y, t.z + 50);
+  const M = new THREE.Matrix4().makeTranslation(t.x - clip.center[0], t.y - clip.center[1], (gz ?? t.z) - clip.center[2]);
+  await worldEdit('paste', { code: clip.code, mp: clip.mp, src_ids: clip.ids, matrix: rowsOf(M) });
+  toast(`Pasted ${clip.ids.length} surfaces at the view centre. Select them to move them.`);
+}
+
+/* ---------------------------------------------------------------- placing (shapes, library models) */
+function viewCentreGround() {
+  const t = V.controls.target;
+  const gz = groundZ(t.x, t.y, t.z + 50);
+  return new THREE.Vector3(t.x, t.y, gz ?? t.z);
+}
+function shapeGeometry(kind, sx, sy, sz) {
+  if (kind === 'plate') sz = 0.1;
+  const g = new THREE.BoxGeometry(sx, sy, sz);
+  if (kind === 'ramp') {
+    const p = g.attributes.position;
+    for (let i = 0; i < p.count; i++) if (p.getY(i) < 0 && p.getZ(i) > 0) p.setZ(i, -sz / 2);
+    p.needsUpdate = true; g.computeVertexNormals();
+  }
+  return g;
+}
+function startShape(kind) {
+  cancelPlacing();
+  const size = [20, 20, 6];
+  const mesh = new THREE.Mesh(shapeGeometry(kind, ...size), new THREE.MeshBasicMaterial({ color: 0xff3040, transparent: true, opacity: 0.45, depthWrite: false }));
+  mesh.add(new THREE.LineSegments(new THREE.EdgesGeometry(mesh.geometry), new THREE.LineBasicMaterial({ color: 0xffffff })));
+  const c = viewCentreGround(); mesh.position.set(c.x, c.y, c.z + size[2] / 2);
+  V.scene.add(mesh);
+  V.placing = { kind: 'shape', shape: kind, obj: mesh, size, surface: -2 };
+  V.gizmo.attach(mesh); V.gizmo.setMode('translate'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true;
+  renderWorldTab();
+  toast(`Place the ${kind}: G move, R rotate, Shift+S scale, Enter to add it.`);
+}
+function resizeShape() {
+  const P = V.placing; if (!P || P.kind !== 'shape') return;
+  P.obj.geometry.dispose(); P.obj.geometry = shapeGeometry(P.shape, ...P.size);
+  P.obj.children[0].geometry.dispose(); P.obj.children[0].geometry = new THREE.EdgesGeometry(P.obj.geometry);
+}
+async function startModel(item) {
+  cancelPlacing();
+  setStatus('Loading ' + item.name + '…');
+  try {
+    const pk = await call('library_model', item.code, item.model);
+    const t = makeTemplate(item.model, pk);
+    const c = viewCentreGround(); t.position.copy(c);
+    V.scene.add(t);
+    V.placing = { kind: 'model', item, obj: t, collide: true, surface: 0, as: 'prop', box: false };
+    V.gizmo.attach(t); V.gizmo.setMode('translate'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true;
+    renderWorldTab(); renderLibrary();
+    toast(`Placing ${item.name}: G move, R rotate, Shift+S scale, Enter to add it to the level.`);
+  } finally { setStatus(''); }
+}
+function cancelPlacing() {
+  if (!V.placing) return;
+  V.gizmo.detach();
+  V.scene.remove(V.placing.obj);
+  V.placing = null;
+  if (V.pickMode === 'surfaces') updateHighlight(); else V.dirtyMarkers = true;
+  renderWorldTab(); renderLibrary();
+}
+async function commitPlacing() {
+  const P = V.placing; if (!P) return;
+  P.obj.updateMatrixWorld();
+  const M = rowsOf(P.obj.matrixWorld);
+  V.gizmo.detach(); V.scene.remove(P.obj); V.placing = null;
+  if (P.kind === 'shape') {
+    await worldEdit('shape', { kind: P.shape, matrix: M, size: P.size, surface: P.surface });
+    toast(`${P.shape} added (${P.surface === -2 ? 'invisible wall' : 'surface ' + P.surface}); collision rebuilt.`);
+  } else {
+    if (P.as === 'prop') {
+      setStatus('Adding prop…');
+      try {
+        const r = await call('prop_add', LV.data.code, LV.data.mp, P.item.code, P.item.model, M, P.box);
+        await loadLevel(true); refreshState(); renderWorldTab();
+        toast(`${P.item.name} added as a prop (in ${r.ext})${r.imported ? ', copied in from ' + P.item.code : ''}${P.box ? ' with a collision box' : ''}.`);
+      } finally { setStatus(''); }
+    } else {
+      await worldEdit('place_model', { code: P.item.code, model: P.item.model, matrix: M, collide: P.collide, surface: P.surface });
+      toast(`${P.item.name} placed into the level geometry${P.collide ? ' with collision' : ''}.`);
+    }
+  }
+  renderLibrary();
+}
+
+/* ---------------------------------------------------------------- camera helpers */
+function focusOn(point, dist) {
+  const off = V.camera.position.clone().sub(V.controls.target);
+  if (dist) off.setLength(dist);
+  V.controls.target.copy(point);
+  V.camera.position.copy(point).add(off);
+}
+function frameAll() {
+  const [lo, hi] = V.data.bounds;
+  const c = new THREE.Vector3((lo[0] + hi[0]) / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2);
+  const size = Math.max(hi[0] - lo[0], hi[1] - lo[1]);
+  V.controls.target.copy(c);
+  V.camera.position.set(c.x, c.y - size * 0.6, c.z + size * 0.6);
+  V.camera.far = Math.max(20000, size * 4); V.camera.updateProjectionMatrix();
+  V.scene.fog.far = Math.max(6000, size * 2.5); V.scene.fog.near = size * 0.6;
+}
+function frameSelection() {
+  if (V.placing) { focusOn(V.placing.obj.position.clone(), 80); return; }
+  if (V.pickMode === 'surfaces' && V.highlight) { focusOn(V.gizmoTarget.position.clone(), 120); return; }
+  const fi = selectedPointField();
+  if (fi < 0) return;
+  const p = parseXYZ(LV.blocks[LV.sel].fields[fi][1]);
+  if (p) focusOn(new THREE.Vector3(p[0], p[1], p[2] || 0), 60);
+}
+
+/* ---------------------------------------------------------------- World tab */
+function seg(options, value, onpick) {
+  const s = el('div', { class: 'seg' });
+  for (const [v, label] of options) s.append(el('button', { class: v === value ? 'on' : '', onclick: () => onpick(v) }, label));
+  return s;
+}
+function check(label, on, fn, title) {
+  const i = el('input', { type: 'checkbox' }); i.checked = on; i.onchange = () => fn(i.checked);
+  return el('label', { class: 'chk', title: title || '' }, i, label);
+}
+function surfaceSelect(value, onchange, withDefault = true) {
+  const s = el('select', {});
+  const SURF = V.data ? V.data.surfaces : {};
+  for (const [k, v] of Object.entries(SURF).sort((a, b) => (+a[0] < 0) - (+b[0] < 0) || +a[0] - +b[0])) {
+    if (!withDefault && k === '0') continue;
+    s.append(el('option', { value: k }, `${v}`));
+  }
+  s.value = String(value);
+  s.onchange = () => onchange(+s.value);
+  return s;
+}
+function section(title, ...kids) { return el('div', { class: 'wsec' }, el('h4', {}, title), ...kids); }
+
+function renderWorldTab() {
+  const box = document.getElementById('worldInfo'); if (!box) return;
+  box.innerHTML = '';
+  if (!V.data) { box.append(el('p', { class: 'dim' }, 'Switch the view to 3D to load the level.')); return; }
+  box.append(section('Show',
+    el('div', { class: 'chks' },
+      check('Models at markers', V.show.models, v => { V.show.models = v; V.dirtyMarkers = true; }, 'Draw the real vehicle / target models instead of coloured markers'),
+      check('Level props', V.show.props, v => { V.show.props = v; V.props.visible = v; }, 'Signs, lampposts, waterfalls... placed by the level\'s _ext models'),
+      check('Water', V.show.water, v => { V.show.water = v; V.waterG.visible = v || V.pickMode === 'water'; }),
+      check('Collision view', V.show.coll, v => { V.show.coll = v; V.world.children.forEach(m => m.material = v ? m.userData.cmat : m.userData.mat); renderWorldTab(); }, 'Colour surfaces by how they collide'),
+      check('Track line', V.show.track, v => { V.show.track = v; V.track.visible = v; }))));
+  if (V.show.coll) {
+    const leg = el('div', { class: 'legend' });
+    for (const [k, v] of Object.entries(V.data.surfaces)) {
+      const c = '#' + (SURF_COLORS[k] ?? 0xaaaaaa).toString(16).padStart(6, '0');
+      leg.append(el('span', {}, el('i', { style: `background:${c}` }), v));
+    }
+    box.append(leg);
+  }
+  box.append(section('Click picks',
+    seg([['all', 'All'], ['objects', 'Objects'], ['surfaces', 'Surfaces'], ['props', 'Props'], ['water', 'Water']], V.allMode ? 'all' : V.pickMode, m => window.V3D.setPickMode(m)),
+    V.allMode ? el('p', { class: 'hint' }, `All: a click picks whatever is under the cursor (object, prop or surface) and the panel below follows it (now: ${V.pickMode}). Ctrl+A selects everything: objects, surfaces and props.`) : null,
+    V.pickMode === 'objects' ? el('div', {}, check('Snap objects to the ground while dragging', V.snap, v => V.snap = v),
+      el('p', { class: 'hint' }, 'Click a marker or model, then G move / R turn (heading). Edits go in the Objects list; Save level writes them.')) : ''));
+
+  if (V.everything) {
+    box.append(section('Everything selected',
+      el('p', {}, `${LV.multi.size} objects, ${V.sel.size} surfaces, ${V.propSel.size} props`),
+      resizeControls('Scales the whole level about the start position, so every spawn, trigger, gate, prop and AI driving line stays in the same place on the bigger (or smaller) road. Click anywhere to drop the selection.')));
+  }
+
+  if (V.placing) {
+    const P = V.placing;
+    const s = section(P.kind === 'shape' ? `New ${P.shape}` : `Placing ${P.item.name}`);
+    if (P.kind === 'shape') {
+      const sizes = el('div', { class: 'row gap' });
+      ['X', 'Y', 'Z'].forEach((a, k) => {
+        const inp = el('input', { type: 'number', value: P.size[k], min: 0.1, step: 1, style: 'width:70px' });
+        inp.onchange = () => { P.size[k] = Math.max(0.1, +inp.value || 1); resizeShape(); };
+        sizes.append(el('label', { class: 'small' }, a + ' ', inp));
+      });
+      s.append(sizes, el('label', { class: 'small dim' }, 'Collision type'), surfaceSelect(P.surface, v => P.surface = v));
+      s.append(el('p', { class: 'hint' }, 'Invisible wall = blocks cars but is not drawn. Pick a surface type for a solid floor/ramp (drawn with the invisible texture, so still unseen).'));
+    } else {
+      const asSel = el('select', {}, el('option', { value: 'prop' }, 'As a prop (its own object)'), el('option', { value: 'scenery' }, 'Baked into the scenery'));
+      asSel.value = P.as; asSel.onchange = () => { P.as = asSel.value; renderWorldTab(); };
+      s.append(el('label', { class: 'small dim' }, 'Place'), asSel);
+      if (P.as === 'prop') {
+        s.append(check('Invisible collision box around it', P.box, v => P.box = v));
+        s.append(el('p', { class: 'hint' }, 'Added like the level’s own signs, lampposts and trees: a separate object you can move, duplicate or delete later in Props mode. Props have no collision of their own, so tick the box to make cars hit it. A model from another level is copied in with its textures; most work, but test the level in game after adding one.'));
+      } else {
+        s.append(check('Give it collision', P.collide, v => P.collide = v), el('label', { class: 'small dim' }, 'Surface'), surfaceSelect(P.surface, v => P.surface = v));
+        s.append(el('p', { class: 'hint' }, 'The model is baked into the level geometry (it becomes scenery, not a moving object). Textures it needs are copied into this level.'));
+      }
+    }
+    s.append(el('div', { class: 'row gap' }, el('button', { class: 'primary', onclick: commitPlacing }, 'Add to level (Enter)'), el('button', { onclick: cancelPlacing }, 'Cancel (Esc)')));
+    box.append(s);
+  }
+
+  if (V.pickMode === 'surfaces') {
+    const ids = [...V.sel.keys()];
+    const s = section(ids.length ? `${ids.length} surface${ids.length > 1 ? 's' : ''} selected` : 'Surfaces');
+    if (!ids.length) s.append(el('p', { class: 'hint' }, 'Click geometry to select it (Shift/Ctrl+click adds). G move, R rotate, Shift+S scale with the gizmo; Del deletes; Ctrl+D duplicates; Ctrl+C / Ctrl+V copy and paste, also between levels. Collision is rebuilt after every edit.'));
+    else {
+      const first = V.sel.get(ids[0]);
+      const matI = V.groups[first.gi].mat;
+      const msel = el('select', { style: 'width:100%' });
+      V.data.materials.forEach((m, i) => msel.append(el('option', { value: i }, `${i}: ${(m.textures[0] || '(no texture)').split('/').pop()}  [${V.data.surfaces[m.surface] ?? m.surface}]`)));
+      msel.value = matI;
+      const prev = el('div', { class: 'big', style: 'margin:6px 0' });
+      const showPrev = () => {
+        const m = V.data.materials[+msel.value]; const tn = (m.textures[0] || '').split('/').pop().toLowerCase();
+        prev.innerHTML = ''; if (V.data.textures[tn]) prev.append(el('img', { src: V.data.textures[tn], style: 'max-height:96px' }));
+      };
+      msel.onchange = showPrev; showPrev();
+      const cur = V.data.materials[matI].surface;
+      const csel = surfaceSelect(cur, () => {});
+      s.append(el('label', { class: 'small dim' }, 'Texture / material'), msel, prev,
+        el('button', { onclick: () => worldEdit('material', { ids, mat: +msel.value }, true).then(() => toast('Material applied')) }, 'Apply material'),
+        el('label', { class: 'small dim', style: 'display:block;margin-top:8px' }, 'Collision'), csel,
+        el('button', { onclick: () => worldEdit('collision', { ids, surface: +csel.value }, true).then(() => toast('Collision changed')) }, 'Apply collision'),
+        el('div', { class: 'row gap', style: 'margin-top:8px;flex-wrap:wrap' },
+          el('button', { onclick: () => V.gizmo.setMode('translate') }, 'Move (G)'),
+          el('button', { onclick: setRotate }, 'Rotate (R)'),
+          el('button', { onclick: () => V.gizmo.setMode('scale') }, 'Scale (Shift+S)'),
+          el('button', { onclick: () => worldEdit('duplicate', { ids, offset: [10, 0, 0] }) }, 'Duplicate'),
+          el('button', { onclick: copySel }, 'Copy'),
+          el('button', { class: 'danger', onclick: deleteSel }, 'Delete')));
+    }
+    const clip = getClip();
+    s.append(el('div', { class: 'row gap', style: 'margin-top:8px;flex-wrap:wrap' },
+      el('button', { disabled: !clip, title: clip ? `${clip.ids.length} surfaces from ${clip.code}` : '', onclick: pasteClip }, clip ? `Paste ${clip.ids.length} from ${clip.code}` : 'Paste'),
+      el('button', { disabled: !V.data.undo, onclick: () => worldEdit('undo', {}) }, `Undo (${V.data.undo})`),
+      el('button', { disabled: !V.data.redo, onclick: () => worldEdit('redo', {}) }, `Redo (${V.data.redo})`)));
+    box.append(s);
+    box.append(surfaceList());
+    box.append(section('Collision shapes',
+      el('div', { class: 'row gap' },
+        el('button', { onclick: () => startShape('block') }, 'Block'),
+        el('button', { onclick: () => startShape('ramp') }, 'Ramp'),
+        el('button', { onclick: () => startShape('plate') }, 'Plate')),
+      el('p', { class: 'hint' }, 'Drops an invisible collision shape at the view centre. Turn on Collision view to see invisible walls (red) and drive-through surfaces (blue).'),
+      el('button', { title: 'Rebuild every collision tree from the geometry as it is now (e.g. after an OBJ import made with an older Studio)',
+        onclick: () => worldEdit('rebuild', {}).then(() => toast('All collision rebuilt from the current geometry')) }, 'Rebuild all collision')));
+  }
+  if (V.pickMode === 'props' && V.propSel && V.propSel.size > 1) {
+    box.append(section(`${V.propSel.size} props selected`,
+      el('div', { class: 'row gap', style: 'flex-wrap:wrap' },
+        el('button', { class: 'danger', onclick: deleteManyProps }, 'Delete all (Del)'),
+        el('button', { onclick: hideManyProps }, 'Hide all'),
+        el('button', { onclick: () => selectProp(null) }, 'Clear selection')),
+      el('p', { class: 'hint' }, 'Ctrl+click adds or removes a prop. Props inside groups cannot be deleted; Delete leaves those and Hide shrinks them instead.')));
+  } else if (V.pickMode === 'props') {
+    const s = section(V.selProp ? `Prop: ${V.selProp.userData.prop.model.split(/[\\/]/).pop()}` : 'Props');
+    if (!V.selProp) s.append(el('p', { class: 'hint' }, 'Signs, lampposts, bridges, waterfalls… the level places with its _ext models. Click one, then G move / R rotate / Shift+S scale; saved when you let go. Turn on "Level props" above to see them.'));
+    else s.append(el('p', { class: 'dim small' }, `Placed by ${V.selProp.userData.prop.ext}`),
+      el('div', { class: 'row gap', style: 'flex-wrap:wrap' },
+        el('button', { onclick: () => V.gizmo.setMode('translate') }, 'Move (G)'),
+        el('button', { onclick: setRotate }, 'Rotate (R)'),
+        el('button', { onclick: () => V.gizmo.setMode('scale') }, 'Scale (Shift+S)'),
+        el('button', { onclick: duplicateProp }, 'Duplicate (Ctrl+D)'),
+        el('button', { class: 'danger', onclick: deleteProp }, 'Delete (Del)'),
+        el('button', { onclick: hideProp, title: 'Shrink it to nothing (for props inside groups, which cannot be deleted)' }, 'Hide')),
+      el('p', { class: 'hint' }, 'To add new props use the Library tab (they are baked into the level geometry).'));
+    box.append(s);
+  }
+  if (V.pickMode === 'water') {
+    const n = V.waterData ? V.waterData.bodies.length : 0;
+    box.append(section('Water',
+      el('p', { class: 'hint' }, n ? `${n} water area${n > 1 ? 's' : ''} (outlined). Click or drag to add water, Alt+drag to remove. Cells are 16 units.` : 'This level has no water file.'),
+      el('div', { class: 'row gap' }, el('span', { class: 'small dim' }, 'Brush'),
+        seg([[1, '1'], [3, '3'], [5, '5']], V.brush, v => { V.brush = v; renderWorldTab(); })),
+      el('div', { class: 'row gap', style: 'margin-top:8px' },
+        el('button', { class: 'primary', disabled: !V.waterDirty.size, onclick: saveWater }, 'Save water'),
+        el('button', { disabled: !V.waterDirty.size, onclick: async () => { const w = await call('level_water', LV.data.code, LV.data.mp); V.waterData = w; V.waterDirty.clear(); buildWater(); renderWorldTab(); } }, 'Discard')),
+      el('p', { class: 'hint' }, 'Only the water surface is painted: the level still needs a low bed under new water for boats.')));
+  }
+  if (!V.everything) box.append(section('Resize level',
+    resizeControls('Makes the whole level bigger or smaller (2 = twice the size) about the start position: road, collision, water, props, every object and the AI driving lines, so spawns stay in their places. Same as Click picks: All, Ctrl+A, Scale everything.')));
+  box.append(section('Blender',
+    el('div', { class: 'row gap' },
+      el('button', { onclick: () => window.V3D.exportObj() }, 'Export OBJ…'),
+      el('button', { onclick: () => window.V3D.importObj() }, 'Import OBJ…')),
+    el('p', { class: 'hint' }, 'Move vertices in Blender (do not add/delete any, keep object names), export OBJ with Y forward / Z up, import here. Collision is rebuilt on import.')));
+  box.append(el('p', { class: 'dim small' }, `${V.data.path}: ${V.data.nmeshes} surfaces, ${V.data.nverts.toLocaleString()} vertices, ${V.data.materials.length} materials` + (V.data.modded ? ' · modded' : '')));
+  const grow = (V.data.size - V.data.orig_size) / 1024;
+  if (Math.abs(grow) >= 1) box.append(el('p', { class: grow > 1024 ? 'warnline' : 'dim small' },
+    `Archive is ${grow > 0 ? '+' : ''}${grow.toFixed(0)} KB vs the original (${(V.data.size / 1048576).toFixed(1)} MB).` + (grow > 1024 ? ' The PS2 has little memory: test in game after big additions.' : '')));
+}
+
+/* ---------------------------------------------------------------- Library tab */
+async function renderLibrary() {
+  const box = document.getElementById('libInfo'); if (!box) return;
+  if (!V.lib) {
+    box.innerHTML = '<p class="dim">Loading the library…</p>';
+    V.lib = (await call('library')).items;
+  }
+  const q = (document.getElementById('libSearch') || {}).value || '';
+  const lv = (document.getElementById('libLevel') || {}).value || '';
+  const show = (document.getElementById('libShow') || {}).value || 'all';
+  const sortBy = (document.getElementById('libSort') || {}).value || 'name';
+  if (!document.getElementById('libSearch')) {
+    box.innerHTML = '';
+    const search = el('input', { id: 'libSearch', placeholder: 'Search models…' });
+    const lsel = el('select', { id: 'libLevel' }, el('option', { value: '' }, 'All levels'));
+    for (const l of STATE.levels) lsel.append(el('option', { value: l.code }, l.name));
+    const ssel = el('select', { id: 'libShow', title: 'Which models to list' },
+      el('option', { value: 'all' }, 'All models'), el('option', { value: 'props' }, 'Props (placed in levels)'),
+      el('option', { value: 'vehicles' }, 'Vehicles'), el('option', { value: 'other' }, 'Everything else'));
+    const osel = el('select', { id: 'libSort', title: 'Order' },
+      el('option', { value: 'name' }, 'Sort by name'), el('option', { value: 'props' }, 'Most used as a prop first'),
+      el('option', { value: 'size' }, 'Biggest first'));
+    search.oninput = renderLibrary; lsel.onchange = renderLibrary; ssel.onchange = renderLibrary; osel.onchange = renderLibrary;
+    box.append(el('div', { class: 'row gap' }, ssel, osel));
+    box.append(el('p', { class: 'dim small' }, 'Every model from every level. Click one to preview it at the view centre (3D view), position it with the gizmo, then Add to level: as a prop (its own object, like the level’s signs and trees) or baked into the scenery with collision. Textures come along.'),
+      el('div', { class: 'row gap' }, search, lsel), el('div', { id: 'libList', class: 'objlist liblist' }));
+  }
+  const list = document.getElementById('libList'); list.innerHTML = '';
+  const ql = q.toLowerCase();
+  let n = 0;
+  const seen = new Set();
+  const rank = it => (/_pieces|_wheels|_blur|_ext/i.test(it.name) ? 1 : 0);
+  const big = it => Math.max(...it.size);
+  const items = [...V.lib].sort((a, b) =>
+    sortBy === 'props' ? (b.prop_uses - a.prop_uses) || a.name.localeCompare(b.name)
+      : sortBy === 'size' ? big(b) - big(a)
+        : rank(a) - rank(b) || a.name.localeCompare(b.name));
+  for (const it of items) {
+    if (lv && it.code !== lv) continue;
+    if (show === 'props' && !it.prop_uses) continue;
+    if (show === 'vehicles' && !it.vehicle) continue;
+    if (show === 'other' && (it.vehicle || it.prop_uses)) continue;
+    if (ql && !(it.name.toLowerCase().includes(ql))) continue;
+    const key = it.name + '|' + it.verts;
+    if (!lv && seen.has(key)) continue;     // the same model in several levels: list it once
+    seen.add(key);
+    if (++n > 400) break;
+    const on = V.placing && V.placing.kind === 'model' && V.placing.item === it;
+    list.append(el('div', { class: 'it' + (on ? ' sel' : ''), title: `${it.model} · ${it.level} · ${it.verts} vertices · ${it.size.join(' × ')} units`, onclick: () => {
+      if (!V.visible) return toast('Switch the view to 3D first', true);
+      startModel(it);
+    } }, el('span', { class: 't' }, it.name.replace(/\.vk$/, '')),
+      it.prop_uses ? el('span', { class: 'badge', title: `placed ${it.prop_uses} times as a prop in the game's levels` }, `prop \u00d7${it.prop_uses}`) : null,
+      el('span', { class: 'dim', style: 'margin-left:auto' }, `${it.code} · ${Math.round(Math.max(...it.size))}`)));
+  }
+  if (!n) list.append(el('p', { class: 'dim', style: 'padding:8px' }, 'No models match.'));
+}
+
+/* ---------------------------------------------------------------- API for app.js */
+window.V3D = {
+  async show(on) {
+    V.visible = on;
+    document.getElementById('view3d').hidden = !on;
+    document.getElementById('map').style.display = on ? 'none' : '';
+    document.getElementById('help3d').hidden = !on;
+    document.getElementById('help2d').hidden = on;
+    if (!on) { cancelPlacing(); return; }
+    if (!V.inited) init();
+    resize();
+    V.renderer.domElement.focus();
+    await loadLevel();
+  },
+  levelChanged() {
+    V.key = null; V.selField = -1; V.mdl = null; cancelPlacing(); clearSurfaceSel();
+    if (V.visible) loadLevel(); else { V.data = null; renderWorldTab(); }
+  },
+  blocksChanged() { V.dirtyMarkers = true; },
+  frame() { frameSelection(); },
+  setPickMode(m) {
+    V.allMode = m === 'all';
+    if (m === 'all') m = 'objects';
+    switchSub(m);
+  },
+  selectAll() { return selectAll3d(); },
+  _switch(m) {
+    cancelPlacing();
+    if (V.selProp) selectProp(null);
+    V.pickMode = m; V.gizmo && V.gizmo.detach(); clearSurfaceSel();
+    if (m === 'props' && !V.show.props) { V.show.props = true; V.props.visible = true; }
+    if (V.gizmo) { V.gizmo.setMode('translate'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true; }
+    if (m === 'objects') V.dirtyMarkers = true;
+    if (V.inited) buildWater();
+    renderWorldTab();
+    V.renderer && V.renderer.domElement.focus();
+  },
+  exportObj: async () => { const r = await call('world_export_obj', LV.data.code, LV.data.mp); if (!r.cancelled) toast(`Exported ${r.meshes} surfaces to ${r.saved}`); },
+  importObj: async () => {
+    const r = await call('world_import_obj', LV.data.code, LV.data.mp);
+    if (r.cancelled) return;
+    toast(`Updated ${r.changed} surfaces` + (r.nskipped ? `, skipped ${r.nskipped} (vertex count changed)` : ''), !!r.nskipped && !r.changed);
+    if (r.changed) { refreshState(); if (V.visible) await loadLevel(true); }
+  },
+  renderWorldTab, renderLibrary,
+  isVisible: () => V.visible,
+  handlesKey: () => V.visible && document.activeElement === (V.renderer && V.renderer.domElement),
+  center: () => [V.controls.target.x, V.controls.target.y, V.controls.target.z],
+  _V: V,     // for tests
+  _ray: (fx, fy) => {
+    const r = V.renderer.domElement.getBoundingClientRect();
+    setRay({ clientX: r.left + r.width * fx, clientY: r.top + r.height * fy });
+    const h = ray.intersectObjects(V.world.children, false);
+    const m0 = V.world.children[0];
+    const bs = m0 && m0.geometry.boundingSphere;
+    const fresh = new THREE.Raycaster(); fresh.ray.copy(ray.ray);
+    const freshHits = fresh.intersectObjects(V.world.children, false).length;
+    const farInfo = String(ray.far) + '/' + typeof ray.far;
+    let sphereHits = 0;
+    for (const m of V.world.children) { const s = m.geometry.boundingSphere.clone().applyMatrix4(m.matrixWorld); if (ray.ray.intersectsSphere(s)) sphereHits++; }
+    return JSON.stringify({ freshHits, farInfo, n: V.world.children.length, sphereHits, bs: bs && [bs.center.toArray().map(Math.round), Math.round(bs.radius)],
+      mw: m0 && m0.matrixWorld.elements.map(v => +v.toFixed(1)), layers: ray.layers.mask, mlayers: m0 && m0.layers.mask, rect: [r.left, r.top, r.width, r.height], hits: h.length, d: h[0] && h[0].distance, far: ray.far, near: ray.near,
+      origin: ray.ray.origin.toArray().map(Math.round), dir: ray.ray.direction.toArray().map(v => +v.toFixed(2)) });
+  },
+  _pick: (fx, fy, shift) => {   // click at a fraction of the view (tests)
+    const r = V.renderer.domElement.getBoundingClientRect();
+    pick({ clientX: r.left + r.width * fx, clientY: r.top + r.height * fy, shiftKey: !!shift, ctrlKey: false });
+    return V.sel.size;
+  },
+};

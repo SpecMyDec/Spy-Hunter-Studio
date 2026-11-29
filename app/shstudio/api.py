@@ -1,0 +1,846 @@
+"""Methods the web UI calls (window.pywebview.api.*). Every method returns
+JSON-able data; errors come back as {'error': message}."""
+import base64
+import functools
+import io
+import os
+import subprocess
+import threading
+import traceback
+
+import numpy as np
+
+from . import leveledit, models, objtxt, pgcode, tables, texture, track, typemodels, vk, water, world
+from .api_media import MediaMixin
+from .project import LEVELS, Project
+
+ELF = 'SLUS_200.56'
+
+KIND_ORDER = ['StartPos', 'AI', 'Plane', 'Target', 'Weapon', 'Waypoint', 'SatCom', 'VanDrop',
+              'Pfx', 'Sound', 'Reverb', 'Voice', 'Splash']
+
+
+def safe(fn):
+    @functools.wraps(fn)
+    def wrap(self, *a, **k):
+        try:
+            return fn(self, *a, **k)
+        except Exception as e:  # report to the UI instead of dying silently
+            traceback.print_exc()
+            return {'error': str(e) or e.__class__.__name__}
+    return wrap
+
+
+class Api(MediaMixin):
+    def __init__(self, root):
+        self._p = Project(root)
+        self._win = None
+        self._arc = {}          # archive path -> (bytes, [Texture])
+        self._job = {'running': False, 'log': [], 'done': False, 'error': None}
+        self._types_cache = None
+
+    def _set_window(self, w):
+        self._win = w
+
+    def log(self, msg):
+        """JS errors land here (and in the console the Studio was started from)."""
+        import sys
+        print('[ui]', msg, file=sys.stderr, flush=True)
+        return True
+
+    # ------------------------------------------------------------ home
+    @safe
+    def state(self):
+        s = dict(self._p.settings)
+        ok, msg = True, ''
+        try:
+            self._p.iso()
+        except Exception as e:
+            ok, msg = False, str(e)
+        return {'settings': s, 'iso_ok': ok, 'iso_msg': msg,
+                'levels': [{'code': c, 'name': n} for c, n in LEVELS],
+                'modded': self._p.modded_files(), 'workspace': self._p.root}
+
+    @safe
+    def set_setting(self, key, value):
+        if key not in ('iso', 'pcsx2', 'out_iso'):
+            return {'error': 'unknown setting'}
+        self._p.set(key, value)
+        self._arc.clear()
+        self._types_cache = None
+        return self.state()
+
+    @safe
+    def browse(self, key):
+        import webview
+        if key == 'out_iso':
+            r = self._win.create_file_dialog(webview.SAVE_DIALOG, save_filename='SpyHunter (USA) [Modded].iso',
+                                             file_types=('Disc image (*.iso)',))
+        else:
+            ft = ('Disc image (*.iso)',) if key == 'iso' else ('Programs (*.exe)',)
+            r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=ft)
+        if not r:
+            return self.state()
+        path = r if isinstance(r, str) else r[0]
+        return self.set_setting(key, path)
+
+    @safe
+    def revert(self, disc_path):
+        self._p.revert(disc_path)
+        self._arc.pop(disc_path.upper(), None)
+        return self.state()
+
+    @safe
+    def revert_all(self):
+        for f in self._p.modded_files():
+            self._p.revert(f)
+        self._arc.clear()
+        return self.state()
+
+    # ------------------------------------------------------------ levels
+    def _all_types(self):
+        if self._types_cache is None:
+            seen = {}
+            for code, _ in LEVELS:
+                for mp in (False, True):
+                    f = self._p.level_files(code, mp)['objects']
+                    if not f:
+                        continue
+                    for b in objtxt.parse(self._p.read_text(f, original=True)).blocks:
+                        t = b.get('Type')
+                        if t:
+                            seen.setdefault(b.kind, set()).add(t)
+            # every vehicle type in the program's table can be used anywhere (Save copies
+            # in the vehicle when the level does not have it)
+            try:
+                from . import aitypes
+                seen.setdefault('AI', set()).update(aitypes.bot_types(self._p.read('SLUS_200.56')).keys())
+            except Exception:      # noqa: BLE001
+                pass
+            self._types_cache = {k: sorted(v) for k, v in seen.items()}
+        return self._types_cache
+
+    @safe
+    def level_load(self, code, mp=False):
+        files = self._p.level_files(code, mp)
+        if not files['objects']:
+            return {'error': f'{code} has no {"multiplayer " if mp else ""}objects file'}
+        of = objtxt.parse(self._p.read_text(files['objects']))
+        sp = []
+        if files['ai']:
+            for name, pts in track.splines(self._p.read(files['ai'])):
+                sp.append([[round(p[0], 1), round(p[1], 1), round(p[2], 1)] for p in pts])
+        npc = tables.parse_npc(self._p.read_text(files['npc'])) if files['npc'] else None
+        pfx = tables.parse_pfx(self._p.read_text(files['pfx'])) if files['pfx'] else None
+        level_types = {}
+        for b in objtxt.parse(self._p.read_text(files['objects'], original=True)).blocks:
+            t = b.get('Type')
+            if t:
+                level_types.setdefault(b.kind, set()).add(t)
+        return {'code': code, 'mp': mp, 'files': files,
+                'modded': {k: (v and self._p.is_modded(v)) for k, v in files.items()},
+                'blocks': [b.to_dict() for b in of.blocks],
+                'splines': sp, 'npc': npc, 'pfx': pfx,
+                'level_types': {k: sorted(v) for k, v in level_types.items()},
+                'all_types': self._all_types(), 'kinds': KIND_ORDER, 'size': self.level_size(code)}
+
+    @safe
+    def level_save(self, code, mp, blocks, npc=None, pfx=None):
+        files = self._p.level_files(code, mp)
+        text = self._p.read_text(files['objects'])
+        of = objtxt.parse(text)
+        newb = [objtxt.Block.from_dict(o) for o in blocks]
+        # keep the original indices (the game ships with gaps, e.g. EN2 has no AI 1);
+        # only a clash gets the next free number of that kind
+        top, seen = {}, set()
+        for b in newb:
+            top[b.kind] = max(top.get(b.kind, -1), b.index)
+        for b in newb:
+            if b.index < 0 or (b.kind, b.index) in seen:
+                top[b.kind] += 1
+                b.index = top[b.kind]
+            seen.add((b.kind, b.index))
+        of.blocks = newb
+        changed = []
+        if self._p.write(files['objects'], objtxt.write(of)):
+            changed.append(files['objects'])
+        if npc is not None and files['npc']:
+            if self._p.write(files['npc'], tables.write_npc(self._p.read_text(files['npc']), npc)):
+                changed.append(files['npc'])
+        if pfx is not None and files['pfx']:
+            if self._p.write(files['pfx'], tables.write_pfx(self._p.read_text(files['pfx']), pfx)):
+                changed.append(files['pfx'])
+        types = {b.get('Type') for b in newb if b.kind == 'AI' and b.get('Type')}
+        types |= {r.get('type') for r in (npc or []) if r.get('type')}
+        imported = self._ensure_ai_types(code, mp, types)
+        return {'ok': True, 'changed': changed, 'imported': imported, 'modded': self._p.modded_files()}
+
+    def _ensure_ai_types(self, code, mp, types):
+        """Copy in the vehicles of AI types this level does not ship (from a level that
+        does), so the game can build them. -> [(type, source level)]"""
+        from . import aitypes
+        bt = aitypes.bot_types(self._p.read('SLUS_200.56'))
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        lpath = self._level_pck(code, mp)
+        dd = self._p.read(dpath)
+        ld, _ = self._archive(lpath)
+        nd, nl, done = dd, ld, []
+        # types the shipped level already lists are left alone (some shipped traffic lists
+        # name vehicles the level does not contain; the game copes, and copying them in
+        # only makes the archive bigger - a Germany test with two such extras crashed)
+        files = self._p.level_files(code, mp)
+        orig = set()
+        try:
+            for b in objtxt.parse(self._p.read_text(files['objects'], original=True)).blocks:
+                if b.kind == 'AI' and b.get('Type'):
+                    orig.add(b.get('Type'))
+            if files['npc']:
+                orig |= {r['type'] for r in tables.parse_npc(self._p.read_text(files['npc'], original=True))}
+        except Exception:      # noqa: BLE001
+            pass
+        for t in sorted(set(types) - orig):
+            rec = bt.get(t)
+            if not rec or aitypes.has_type(nd, rec['model']):
+                continue
+            for src, _name in LEVELS:
+                try:
+                    sd = self._p.read(f'{src}/{src}D.PCK', original=True)
+                except FileNotFoundError:
+                    continue
+                if aitypes.has_type(sd, rec['model']):
+                    st = self._p.read(f'{src}/{src}.PCK', original=True)
+                    nd, nl, _ = aitypes.import_type(nd, nl, sd, st, rec['model'])
+                    done.append([t, src])
+                    break
+        if nd is not dd:
+            self._store_archive(dpath, nd)
+        if nl is not ld:
+            self._store_archive(lpath, nl)
+        return done
+
+    @safe
+    def level_revert(self, code, mp):
+        """Back to the shipped level: every modded file in the level's folder, story and
+        2-player (they share the AI track and water, and a resize changes both): objects,
+        traffic, effects, geometry archives, model/prop archives. For the Proving Grounds
+        the position numbers a resize scaled in the game program are put back too."""
+        reverted = []
+        for name in self._p.list_dir(code):
+            path = f'{code}/{name}'
+            if self._p.is_modded(path):
+                self._p.revert(path)
+                reverted.append(path)
+            self._arc.pop(path.upper(), None)
+            if hasattr(self, '_edits'):
+                self._edits.pop(path.upper(), None)
+        if code in pgcode.LEVEL_CLASS and self._p.is_modded(ELF):
+            cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
+            nd = pgcode.restore(cur, orig, pgcode.LEVEL_CLASS[code])
+            if nd != cur:
+                if nd == orig:
+                    self._p.revert(ELF)
+                else:
+                    self._p.write(ELF, nd)
+                reverted.append(ELF)
+        self._cat = {}
+        self._lib = None
+        r = self.level_load(code, mp)
+        r['reverted'] = reverted
+        return r
+
+    @safe
+    def level_size(self, code):
+        """How big the level is now compared with the shipped one (1 = original), read
+        from the length of its first AI driving line (the .AI file is always resized)."""
+        from . import levelscale
+        ai = next((n for n in self._p.list_dir(code) if n.upper() == f'{code}.AI'), None)
+        if not ai or not self._p.is_modded(f'{code}/{ai}'):
+            return 1.0
+        a = levelscale.first_length(self._p.read(f'{code}/{ai}'))
+        o = levelscale.first_length(self._p.read(f'{code}/{ai}', original=True))
+        return round(a / o, 3) if a and o else 1.0
+
+    def level_scale(self, code, size, include_mp=True):
+        """Resize the whole level to `size` times the shipped size (2 = twice as big),
+        about its start position (see levelscale.py). Resizing again sets a new size; it
+        does not stack on the current one."""
+        from . import levelscale
+        target = float(size)
+        if not 0.2 <= target <= 5:
+            return {'error': 'Use a size between 0.2 and 5'}
+        cur = self.level_size(code)
+        f = target / cur
+        if abs(f - 1) < 1e-4:
+            return {'error': f'The level is already x{target:g}'}
+        files = self._p.level_files(code, False)
+        start = next((b for b in objtxt.parse(self._p.read_text(files['objects'])).blocks if b.kind == 'StartPos'), None)
+        pivot = [float(x) for x in start.get('XYZ').split()[:3]] if start else [0.0, 0.0, 0.0]
+        report = []
+        if code in pgcode.LEVEL_CLASS:
+            # the Proving Grounds keep target/barrel positions in the program: scale those
+            # too, about the world origin (the numbers there are absolute)
+            pivot = [0.0, 0.0, 0.0]
+            nd, n = pgcode.scale(self._p.read(ELF), pgcode.LEVEL_CLASS[code], f, self._p.read(ELF, original=True))
+            self._p.write(ELF, nd)
+            report.append(f'game program: {n} target/barrel positions')
+        modes = [False, True] if include_mp else [False]
+        names = self._p.list_dir(code)
+        for mp in modes:
+            fl = self._p.level_files(code, mp)
+            if mp and not fl['objects']:
+                continue
+            lpath = self._level_pck(code, mp)
+            nd, nmesh, nw = levelscale.scale_world(self._p.read(lpath), f, pivot)
+            self._store_archive(lpath, nd)
+            if hasattr(self, '_edits'):
+                self._edits.pop(lpath.upper(), None)
+            dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+            if dpath.split('/')[1] in names:
+                dd, nprops = levelscale.scale_props(self._p.read(dpath), f, pivot)
+                self._store_archive(dpath, dd)
+            else:
+                nprops = 0
+            self._p.write(fl['objects'], levelscale.scale_objects(self._p.read_text(fl['objects']), f, pivot))
+            report.append(f'{"2-player" if mp else "story"}: {nmesh} surfaces, {nw} water bodies, {nprops} props, objects')
+        for name in names:
+            u = name.upper()
+            if u.endswith('.AI'):
+                nd, n = levelscale.scale_ai(self._p.read(f'{code}/{name}'), f, pivot)
+                self._p.write(f'{code}/{name}', nd)
+                report.append(f'{name}: {n} track splines')
+            elif u.endswith('.WTR'):
+                nd, n = levelscale.scale_water(self._p.read(f'{code}/{name}'), f, pivot)
+                self._p.write(f'{code}/{name}', nd)
+                report.append(f'{name}: {n} water bodies')
+        self._cat = {}
+        return {'ok': True, 'pivot': pivot, 'report': report, 'size': target, 'modded': self._p.modded_files()}
+
+    # ------------------------------------------------------------ damage / targets
+    @safe
+    def damage_load(self):
+        d = tables.parse_damage(self._p.read_text('DATA/DAMAGE.TXT'))
+        d['original'] = tables.parse_damage(self._p.read_text('DATA/DAMAGE.TXT', original=True))['rows']
+        d['modded'] = self._p.is_modded('DATA/DAMAGE.TXT')
+        return d
+
+    @safe
+    def damage_save(self, rows):
+        t = self._p.read_text('DATA/DAMAGE.TXT')
+        self._p.write('DATA/DAMAGE.TXT', tables.write_damage(t, rows))
+        return self.damage_load()
+
+    @safe
+    def targets_load(self):
+        return {'blocks': tables.parse_targets(self._p.read_text('DATA/TARGET.TXT')),
+                'modded': self._p.is_modded('DATA/TARGET.TXT')}
+
+    @safe
+    def targets_save(self, blocks):
+        t = self._p.read_text('DATA/TARGET.TXT')
+        self._p.write('DATA/TARGET.TXT', tables.write_targets(t, blocks))
+        return self.targets_load()
+
+    # ------------------------------------------------------------ textures
+    def _archive(self, path):
+        key = path.upper()
+        if key not in self._arc:
+            d = self._p.read(path)
+            ts, bad = texture.textures(d)
+            self._arc[key] = (d, ts)
+        return self._arc[key]
+
+    # ------------------------------------------------------------ 3D world
+    def _level_pck(self, code, mp):
+        names = self._p.list_dir(code)
+        want = (f'MP{code}.PCK' if mp else f'{code}.PCK').upper()
+        if want not in names:
+            raise FileNotFoundError(f'{code}/{want} not on the disc')
+        return f'{code}/{want}'
+
+    def _edit(self, path):
+        """LevelEdit session for a level archive (kept while its bytes are current)."""
+        if not hasattr(self, '_edits'):
+            self._edits = {}
+        d, ts = self._archive(path)
+        e = self._edits.get(path.upper())
+        if e is None or e.data != d:
+            e = leveledit.LevelEdit(d)
+            self._edits[path.upper()] = e
+        return e
+
+    def _store_archive(self, path, nd):
+        self._p.write(path, nd)
+        self._arc.pop(path.upper(), None)
+
+    def _tex_images(self, d, ts, wanted, out_imgs, out_alpha):
+        byname = {}
+        for t in ts:
+            byname.setdefault(typemodels.base(t.name).lower(), t)
+        for tn in wanted:
+            k = typemodels.base(tn).lower()
+            if k in byname and k not in out_imgs:
+                im = texture.to_image(d, byname[k])
+                im.thumbnail((256, 256))
+                bio = io.BytesIO()
+                im.save(bio, 'WEBP', quality=85, method=4)
+                out_imgs[k] = 'data:image/webp;base64,' + base64.b64encode(bio.getvalue()).decode()
+                if im.getextrema()[3][0] < 200:
+                    a = np.asarray(im.getchannel('A'))
+                    soft = ((a > 24) & (a < 230)).mean()
+                    out_alpha[k] = 'blend' if soft > 0.15 else 'cut'
+
+    @safe
+    def level_geometry(self, code, mp=False):
+        path = self._level_pck(code, mp)
+        e = self._edit(path)
+        d, ts = self._archive(path)
+        by_mat = {}
+        lo = np.array([1e9] * 3); hi = -lo
+        for i, (gi, mi) in enumerate(e.ids):
+            m = e.track.groups[gi].meshes[mi]
+            by_mat.setdefault(m.mat, []).append(i)
+        groups = []
+        for mat, ids in sorted(by_mat.items()):
+            vs = [e.mesh(i).v for i in ids]
+            v = np.concatenate(vs)
+            idx, ranges, k = [], [], 0
+            for i, vv in zip(ids, vs):
+                idx += world.strip_indices(e.mesh(i).lens, k)
+                ranges.append([i, k, len(vv), 1 if e.mesh(i).collide else 0])
+                k += len(vv)
+            pos = np.ascontiguousarray(v['p'], dtype='<f4')
+            lo = np.minimum(lo, pos.min(0)); hi = np.maximum(hi, pos.max(0))
+            col = np.minimum(v['c'].astype(np.uint16) * 2, 255).astype(np.uint8)
+            groups.append({'mat': int(mat),
+                           'pos': base64.b64encode(pos.tobytes()).decode(),
+                           'uv': base64.b64encode(np.ascontiguousarray(v['uv'], dtype='<f4').tobytes()).decode(),
+                           'col': base64.b64encode(np.ascontiguousarray(col).tobytes()).decode(),
+                           'idx': base64.b64encode(np.array(idx, dtype='<u4').tobytes()).decode(),
+                           'meshes': ranges})
+        imgs, alpha = {}, {}
+        mats = e.materials()
+        self._tex_images(d, ts, [m['textures'][0] for m in mats if m['textures']], imgs, alpha)
+        return {'materials': mats, 'groups': groups, 'bounds': [lo.tolist(), hi.tolist()],
+                'nverts': int(sum(len(e.mesh(i).v) for i in range(len(e.ids)))), 'nmeshes': len(e.ids),
+                'textures': imgs, 'alpha': alpha, 'path': path, 'modded': self._p.is_modded(path),
+                'surfaces': {str(k): v for k, v in leveledit.SURFACES.items()},
+                'undo': len(e.undo), 'redo': len(e.redo),
+                'size': len(d), 'orig_size': self._p.iso().get(path).size}
+
+    @safe
+    def world_edit(self, code, mp, op, args):
+        """One editing operation on the level geometry; the archive is saved."""
+        path = self._level_pck(code, mp)
+        e = self._edit(path)
+        a = args or {}
+        ids = [int(i) for i in a.get('ids', [])]
+        if op == 'transform':
+            nd = e.transform(ids, a['matrix'])
+        elif op == 'delete':
+            nd = e.delete(ids)
+        elif op == 'duplicate':
+            nd = e.duplicate(ids, a.get('offset', (0, 0, 0)))
+        elif op == 'material':
+            nd = e.set_material(ids, int(a['mat']))
+        elif op == 'collision':
+            nd = e.set_collision(ids, int(a['surface']))
+        elif op == 'shape':
+            refs = [self._p.read(self._level_pck(c, False)) for c in ('EN2', 'FR1', 'GE1')]
+            nd = e.add_shape(a['kind'], a['matrix'], a['size'], int(a.get('surface', -2)), refs,
+                             a.get('material'))
+        elif op == 'paste':
+            src = self._p.read(self._level_pck(a['code'], bool(a.get('mp'))))
+            nd = e.paste(src, [int(i) for i in a['src_ids']], a.get('matrix'))
+        elif op == 'place_model':
+            md = self._p.read(f"{a['code']}/{a['code']}D.PCK")
+            td = self._p.read(self._level_pck(a['code'], False))
+            nd = e.place_model(md, a['model'], td, a['matrix'], int(a.get('surface', 0)),
+                               bool(a.get('collide', True)))
+        elif op == 'rebuild':
+            nd = e.rebuild_collision()
+        elif op == 'undo':
+            nd = e.do_undo()
+        elif op == 'redo':
+            nd = e.do_redo()
+        else:
+            return {'error': f'unknown edit {op}'}
+        self._store_archive(path, nd)
+        return {'ok': True, 'undo': len(e.undo), 'redo': len(e.redo), 'nmeshes': len(e.ids),
+                'ids': e.last_ids, 'modded': self._p.modded_files()}
+
+    # ------------------------------------------------------------ models / props / water
+    def _model_pack(self, d, ob):
+        r = models.read_model(d, ob)
+        if r is None:
+            return None
+        parts = []
+        for p in r['parts']:
+            M = np.asarray(p['m'], np.float64)
+            P = np.c_[p['v']['p'].astype(np.float64), np.ones(len(p['v']))] @ M
+            N = p['v']['n'][:, :3].astype(np.float64) @ M[:3, :3]
+            N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-6)
+            parts.append({'pos': base64.b64encode(P[:, :3].astype('<f4').tobytes()).decode(),
+                          'nrm': base64.b64encode(N.astype('<f4').tobytes()).decode(),
+                          'uv': base64.b64encode(np.ascontiguousarray(p['v']['uv'], '<f4').tobytes()).decode(),
+                          'idx': base64.b64encode(np.array(models.strip_tris(p['lens']), '<u4').tobytes()).decode(),
+                          'tex': typemodels.base(p['tex']).lower() if p['tex'] else ''})
+        return {'parts': parts, 'refs': r['refs']}
+
+    @safe
+    def level_models(self, code, mp=False):
+        """Models of the level's XXD.PCK, which model each object Type uses, and the
+        prop instances placed by the *_ext models."""
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        dd = self._p.read(dpath)
+        lpath = self._level_pck(code, mp)
+        ld, lts = self._archive(lpath)
+        ms = models.models_in(dd)
+        files = self._p.level_files(code, mp)
+        tm = typemodels.target_models(self._p.read_text('DATA/TARGET.TXT'))
+        types = {}
+        for b in objtxt.parse(self._p.read_text(files['objects'])).blocks:
+            t = b.get('Type')
+            if t and b.kind in ('AI', 'Target', 'Plane', 'Weapon') and (b.kind, t) not in types:
+                types[(b.kind, t)] = typemodels.resolve(t, b.kind, list(ms), tm)
+        need = {n for v in types.values() for n in v}
+        out_models, instances = {}, []
+        for n, ob in ms.items():
+            if n.lower().endswith('_ext.vk'):
+                r = models.read_model(dd, ob)
+                refs = r['refs'] if r else []
+                for ref in refs:     # flags are render bits (0x2/0x4/0x8/0x10); every ref is drawn
+                    instances.append({'model': ref['name'], 'm': ref['m'], 'ext': n, 'moff': ref['moff'],
+                                      'twin': None, 'flags': ref['flags']})
+                    need.add(ref['name'])
+        for n in need:
+            if n in ms:
+                pk = self._model_pack(dd, ms[n])
+                if pk and pk['parts']:
+                    out_models[n] = pk
+        # sky dome: the vkModel inside the level's world archive
+        for ob in vk.objects(ld):
+            if ob.cls == 'vkModel':
+                sky = self._model_pack(ld, ob)
+                if sky and sky['parts']:
+                    out_models['__sky__'] = sky
+                break
+        imgs, alpha = {}, {}
+        self._tex_images(ld, lts, [p['tex'] for m in out_models.values() for p in m['parts'] if p['tex']], imgs, alpha)
+        return {'models': out_models, 'types': {f'{k}|{t}': v for (k, t), v in types.items()},
+                'instances': instances, 'textures': imgs, 'alpha': alpha, 'sky': '__sky__' in out_models}
+
+    @safe
+    def prop_transform(self, code, mp, moff, twin, matrix):
+        """Apply a world-space change W (row-vector 4x4) to a placed prop (vkModelRef
+        matrix, written in place in XXD.PCK). twin: an optional second ref given the mirrored change."""
+        import struct as _st
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        d = bytearray(self._p.read(dpath))
+        W = np.asarray(matrix, np.float64).reshape(4, 4)
+        S = np.diag([1.0, 1.0, -1.0, 1.0])
+        for off, Wk in ((int(moff), W), (int(twin) if twin is not None else None, S @ W @ S)):
+            if off is None:
+                continue
+            cur = np.array(_st.unpack_from('<16f', d, off), np.float64).reshape(4, 4)
+            new = cur @ Wk
+            _st.pack_into('<16f', d, off, *new.astype(np.float32).ravel().tolist())
+        self._p.write(dpath, bytes(d))
+        return {'ok': True, 'modded': self._p.modded_files()}
+
+    @safe
+    def level_water(self, code, mp=False):
+        names = self._p.list_dir(code)
+        wtr = next((n for n in names if n.upper() == f'{code}.WTR'), None)
+        if not wtr:
+            return {'bodies': [], 'path': None}
+        d = self._p.read(f'{code}/{wtr}')
+        out = []
+        for w in water.parse(d):
+            out.append({'W': w['W'], 'H': w['H'], 'color': w['color'], 'm': w['m'],
+                        'mask': base64.b64encode(w['mask'].tobytes()).decode()})
+        return {'bodies': out, 'path': f'{code}/{wtr}', 'cell': water.CELL,
+                'modded': self._p.is_modded(f'{code}/{wtr}')}
+
+    @safe
+    def water_save(self, code, index, mask_b64):
+        res = self.level_water(code)
+        path = res['path']
+        d = self._p.read(path)
+        mask = np.frombuffer(base64.b64decode(mask_b64), np.uint8)
+        self._p.write(path, water.set_mask(d, int(index), mask))
+        return {'ok': True, 'modded': self._p.modded_files()}
+
+    # ------------------------------------------------------------ library
+    @safe
+    def library(self):
+        """Every model with geometry in every level (cached), for placing anywhere."""
+        if getattr(self, '_lib', None) is None:
+            items = []
+            # how often each model is placed as a prop (in any level's _ext lists), and
+            # which models are vehicles (the program's vehicle table)
+            prop_uses = {}
+            vehicle_models = set()
+            try:
+                from . import aitypes
+                for rec in aitypes.bot_types(self._p.read('SLUS_200.56')).values():
+                    vehicle_models.add(rec['model'].lower())
+            except Exception:      # noqa: BLE001
+                pass
+            for code, name in LEVELS:
+                try:
+                    dd = self._p.read(f'{code}/{code}D.PCK')
+                except FileNotFoundError:
+                    continue
+                for n, ob in models.models_in(dd).items():
+                    if n.lower().endswith('_ext.vk'):
+                        r = models.read_model(dd, ob)
+                        for ref in (r['refs'] if r else []):
+                            k = typemodels.base(ref['name']).lower()
+                            prop_uses[k] = prop_uses.get(k, 0) + 1
+            for code, name in LEVELS:
+                try:
+                    dd = self._p.read(f'{code}/{code}D.PCK')
+                except FileNotFoundError:
+                    continue
+                for n, ob in models.models_in(dd).items():
+                    if n.lower().endswith('_ext.vk'):
+                        continue
+                    r = models.read_model(dd, ob)
+                    if not r or not r['parts']:
+                        continue
+                    nv = sum(len(p['v']) for p in r['parts'])
+                    P = np.concatenate([(np.c_[p['v']['p'], np.ones(len(p['v']))] @ np.asarray(p['m']))[:, :3] for p in r['parts']])
+                    base = typemodels.base(n).lower()
+                    stem = base[:-3] if base.endswith('.vk') else base
+                    vehicle = base in vehicle_models or any(stem.endswith(sfx) and stem[:-len(sfx)] + '.vk' in vehicle_models
+                                                            for sfx in ('_wheels', '_wheels_blur', '_pieces'))
+                    items.append({'code': code, 'level': name, 'model': n, 'name': typemodels.base(n),
+                                  'verts': int(nv), 'size': (P.max(0) - P.min(0)).round(2).tolist(),
+                                  'prop_uses': prop_uses.get(base, 0), 'vehicle': vehicle})
+            self._lib = items
+        return {'items': self._lib}
+
+    @safe
+    def library_model(self, code, model):
+        dd = self._p.read(f'{code}/{code}D.PCK')
+        ms = models.models_in(dd)
+        pk = self._model_pack(dd, ms[model])
+        ld, lts = self._archive(self._level_pck(code, False))
+        imgs, alpha = {}, {}
+        self._tex_images(ld, lts, [p['tex'] for p in pk['parts'] if p['tex']], imgs, alpha)
+        pk['textures'], pk['alpha'] = imgs, alpha
+        return pk
+
+    @safe
+    def world_export_obj(self, code, mp):
+        import webview
+        r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+        if not r:
+            return {'cancelled': True}
+        folder = os.path.join(r if isinstance(r, str) else r[0], f'{code}{"_2P" if mp else ""}_level')
+        os.makedirs(folder, exist_ok=True)
+        path = self._level_pck(code, mp)
+        d, ts = self._archive(path)
+        w = world.parse(d)
+        names = {}
+        for t in ts:
+            k = typemodels.base(t.name).lower()
+            if k in names:
+                continue
+            fn = os.path.splitext(k)[0] + '.png'
+            texture.to_image(d, t).save(os.path.join(folder, fn))
+            names[k] = fn
+        obj, mtl = world.to_obj(d, w, f'{code}.mtl', names)
+        with open(os.path.join(folder, f'{code}.obj'), 'w') as f:
+            f.write(obj)
+        with open(os.path.join(folder, f'{code}.mtl'), 'w') as f:
+            f.write(mtl)
+        return {'saved': folder, 'meshes': len(w.meshes)}
+
+    @safe
+    def world_import_obj(self, code, mp):
+        import webview
+        r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=('Wavefront OBJ (*.obj)',))
+        if not r:
+            return {'cancelled': True}
+        fn = r if isinstance(r, str) else r[0]
+        path = self._level_pck(code, mp)
+        d, ts = self._archive(path)
+        w = world.parse(d)
+        with open(fn, encoding='latin1') as f:
+            nd, changed, skipped = world.from_obj(d, w, f.read())
+        if changed:
+            # rebuild collision for the moved geometry
+            e = leveledit.LevelEdit(nd)
+            for gi in range(len(e.track.groups)):
+                e.track.mark(gi)
+            e.ti = leveledit.normalize(e.pieces, e.track)
+            p = e.pieces[e.ti]
+            p.body = p.body[:p.data_off] + e.track.serialize()
+            from . import vkstream
+            nd = vkstream.join(e.pieces, e.tail_path)
+            self._store_archive(path, nd)
+        return {'changed': changed, 'skipped': skipped[:20], 'nskipped': len(skipped)}
+
+    @safe
+    def tex_archives(self):
+        out = []
+        for a in self._p.texture_archives():
+            out.append({'path': a, 'modded': self._p.is_modded(a)})
+        return out
+
+    @safe
+    def tex_list(self, path):
+        d, ts = self._archive(path)
+        return {'path': path, 'modded': self._p.is_modded(path),
+                'items': [{'i': i, 'name': t.name.replace('\\', '/').split('/')[-1], 'full': t.name,
+                           'w': t.w, 'h': t.h, 'fmt': texture.PSM_NAMES.get(t.psm, hex(t.psm)),
+                           'mips': t.nlevels} for i, t in enumerate(ts)]}
+
+    def _png(self, img, max_side=None):
+        if max_side:
+            img = img.copy()
+            img.thumbnail((max_side, max_side))
+        bio = io.BytesIO()
+        img.save(bio, 'PNG')
+        return 'data:image/png;base64,' + base64.b64encode(bio.getvalue()).decode()
+
+    @safe
+    def tex_thumbs(self, path, start, count, size=96):
+        d, ts = self._archive(path)
+        out = []
+        for i in range(start, min(len(ts), start + count)):
+            out.append(self._png(texture.to_image(d, ts[i]), size))
+        return {'start': start, 'images': out}
+
+    @safe
+    def tex_image(self, path, i):
+        d, ts = self._archive(path)
+        return {'png': self._png(texture.to_image(d, ts[i]))}
+
+    @safe
+    def tex_export(self, path, i):
+        import webview
+        d, ts = self._archive(path)
+        t = ts[i]
+        name = os.path.splitext(t.name.replace('\\', '/').split('/')[-1])[0] + '.png'
+        r = self._win.create_file_dialog(webview.SAVE_DIALOG, save_filename=name, file_types=('PNG image (*.png)',))
+        if not r:
+            return {'cancelled': True}
+        out = r if isinstance(r, str) else r[0]
+        texture.to_image(d, t).save(out)
+        return {'saved': out}
+
+    @safe
+    def tex_export_all(self, path):
+        import webview
+        r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+        if not r:
+            return {'cancelled': True}
+        folder = r if isinstance(r, str) else r[0]
+        d, ts = self._archive(path)
+        sub = os.path.join(folder, path.replace('/', '_'))
+        os.makedirs(sub, exist_ok=True)
+        used = set()
+        for t in ts:
+            base = os.path.splitext(t.name.replace('\\', '/').split('/')[-1])[0]
+            n, k = base, 2
+            while n.lower() in used:
+                n = f'{base}_{k}'; k += 1
+            used.add(n.lower())
+            texture.to_image(d, t).save(os.path.join(sub, n + '.png'))
+        return {'saved': sub, 'count': len(ts)}
+
+    def _import_into(self, path, pairs):
+        d, ts = self._archive(path)
+        from PIL import Image
+        patches = []
+        for i, file in pairs:
+            with Image.open(file) as im:
+                patches += texture.encode(d, ts[i], im)
+        nd = texture.apply_patches(d, patches)
+        self._p.write(path, nd)
+        self._arc.pop(path.upper(), None)
+
+    @safe
+    def tex_import(self, path, i):
+        import webview
+        r = self._win.create_file_dialog(webview.OPEN_DIALOG, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.tga)',))
+        if not r:
+            return {'cancelled': True}
+        f = r if isinstance(r, str) else r[0]
+        self._import_into(path, [(i, f)])
+        return {'ok': True, 'png': self.tex_image(path, i)['png']}
+
+    @safe
+    def tex_import_folder(self, path):
+        """Import every PNG in a folder whose name matches a texture in the archive
+        (the names tex_export_all writes)."""
+        import webview
+        r = self._win.create_file_dialog(webview.FOLDER_DIALOG)
+        if not r:
+            return {'cancelled': True}
+        folder = r if isinstance(r, str) else r[0]
+        d, ts = self._archive(path)
+        names = {}
+        used = set()
+        for i, t in enumerate(ts):
+            base = os.path.splitext(t.name.replace('\\', '/').split('/')[-1])[0]
+            n, k = base, 2
+            while n.lower() in used:
+                n = f'{base}_{k}'; k += 1
+            used.add(n.lower())
+            names[n.lower()] = i
+        pairs = []
+        for fn in os.listdir(folder):
+            b, ext = os.path.splitext(fn)
+            if ext.lower() == '.png' and b.lower() in names:
+                pairs.append((names[b.lower()], os.path.join(folder, fn)))
+        if not pairs:
+            return {'error': 'No PNGs in that folder match texture names in this archive.'}
+        self._import_into(path, pairs)
+        return {'ok': True, 'count': len(pairs)}
+
+    # ------------------------------------------------------------ build / play
+    @safe
+    def build_start(self):
+        if self._job['running']:
+            return {'error': 'A build is already running'}
+        self._job = {'running': True, 'log': ['Starting build...'], 'done': False, 'error': None, 'out': None}
+
+        def run():
+            try:
+                out, rep = self._p.build(progress=lambda m: self._job['log'].append(m))
+                self._job['log'] += rep or ['No modded files - the output is a copy of the original.']
+                self._job['log'].append(f'Done: {out}')
+                self._job['out'] = out
+            except Exception as e:
+                traceback.print_exc()
+                self._job['error'] = str(e)
+                self._job['log'].append('Build failed: ' + str(e))
+            finally:
+                self._job['running'] = False
+                self._job['done'] = True
+        threading.Thread(target=run, daemon=True).start()
+        return self._job
+
+    @safe
+    def build_status(self):
+        return self._job
+
+    @safe
+    def play(self, which='modded'):
+        exe = self._p.settings.get('pcsx2')
+        if not exe or not os.path.isfile(exe):
+            return {'error': 'Set the PCSX2 program on the Home page first.'}
+        iso = self._p.settings['out_iso'] if which == 'modded' else self._p.settings['iso']
+        if not os.path.isfile(iso):
+            return {'error': 'Build the modded ISO first.' if which == 'modded' else 'Original ISO not found.'}
+        subprocess.Popen([exe, iso], cwd=os.path.dirname(exe))
+        return {'ok': True, 'iso': iso}
+
+    @safe
+    def open_folder(self, which):
+        p = self._p.root if which == 'workspace' else os.path.dirname(self._p.settings['out_iso'])
+        os.startfile(p)
+        return {'ok': True}

@@ -1,0 +1,202 @@
+"""Workspace: settings, the original disc, and the modded-file overlay.
+
+Modded files live in <workspace>/mods/<DISC PATH> (e.g. mods/FR1/OBJECTS.TXT).
+Reading a file returns the modded copy when there is one, else the disc's.
+The original ISO is never written to.
+"""
+import json
+import os
+import re
+import threading
+
+from . import iso as isomod
+
+LEVELS = [  # (folder, display name) in the order the game's level table lists them
+    ('PG1', 'Proving Grounds 1'), ('GE1', 'Germany 1'), ('VE1', 'Venice 1'),
+    ('KW1', 'Key West 1'), ('FR1', 'France 1'), ('PAN1', 'Panama 1'),
+    ('PG2', 'Proving Grounds 2'), ('EN2', 'England'), ('GE2', 'Germany 2'),
+    ('PAN2', 'Panama 2'), ('FR2', 'France 2'), ('KW2', 'Key West 2'),
+    ('VE2', 'Venice 2'), ('MID', 'Mideast'),
+]
+
+DEFAULT_ISO = os.path.join(os.path.expanduser('~'), 'Desktop', 'Games', 'PCSX2', 'Games', 'SpyHunter (USA).iso')
+DEFAULT_PCSX2 = os.path.join(os.path.expanduser('~'), 'Desktop', 'Games', 'PCSX2', 'pcsx2-qt.exe')
+
+
+class Project:
+    def __init__(self, root):
+        self.root = root
+        self.mods = os.path.join(root, 'mods')
+        self.settings_path = os.path.join(root, 'settings.json')
+        os.makedirs(self.mods, exist_ok=True)
+        self.lock = threading.RLock()
+        self.settings = {'iso': '', 'pcsx2': '', 'out_iso': ''}
+        if os.path.isfile(self.settings_path):
+            try:
+                with open(self.settings_path, encoding='utf-8') as f:
+                    self.settings.update(json.load(f))
+            except (OSError, ValueError):
+                pass
+        if not self.settings['iso'] and os.path.isfile(DEFAULT_ISO):
+            self.settings['iso'] = DEFAULT_ISO
+        if not self.settings['pcsx2'] and os.path.isfile(DEFAULT_PCSX2):
+            self.settings['pcsx2'] = DEFAULT_PCSX2
+        if not self.settings['out_iso']:
+            self.settings['out_iso'] = os.path.join(root, 'SpyHunter (USA) [Modded].iso')
+        self._iso = None
+        self._iso_path = None
+        self.save_settings()
+
+    # ------------------------------------------------------------ settings
+    def save_settings(self):
+        with open(self.settings_path, 'w', encoding='utf-8') as f:
+            json.dump(self.settings, f, indent=2)
+
+    def set(self, key, value):
+        self.settings[key] = value
+        if key == 'iso':
+            self._iso = None
+        self.save_settings()
+
+    # ------------------------------------------------------------ disc access
+    def iso(self):
+        with self.lock:
+            p = self.settings.get('iso')
+            if not p or not os.path.isfile(p):
+                raise FileNotFoundError('Choose your Spy Hunter (USA) ISO on the Home page first.')
+            if self._iso is None or self._iso_path != p:
+                if self._iso:
+                    self._iso.close()
+                self._iso = isomod.Iso(p)
+                self._iso_path = p
+                if not self._iso.get('SLUS_200.56'):
+                    raise ValueError('That ISO is not Spy Hunter (USA) - SLUS_200.56 is missing.')
+            return self._iso
+
+    def mod_path(self, disc_path):
+        return os.path.join(self.mods, *disc_path.replace('\\', '/').upper().split('/'))
+
+    def is_modded(self, disc_path):
+        return os.path.isfile(self.mod_path(disc_path))
+
+    def read(self, disc_path, original=False):
+        mp = self.mod_path(disc_path)
+        if not original and os.path.isfile(mp):
+            with open(mp, 'rb') as f:
+                return f.read()
+        with self.lock:
+            return self.iso().read_file(disc_path)
+
+    def read_text(self, disc_path, original=False):
+        return self.read(disc_path, original).decode('latin1')
+
+    def write(self, disc_path, data):
+        """Store a modded file; storing bytes equal to the original removes the mod."""
+        mp = self.mod_path(disc_path)
+        if isinstance(data, str):
+            data = data.encode('latin1')
+        if data == self.read(disc_path, original=True):
+            if os.path.isfile(mp):
+                os.remove(mp)
+            return False
+        os.makedirs(os.path.dirname(mp), exist_ok=True)
+        tmp = mp + '.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, mp)
+        return True
+
+    def revert(self, disc_path):
+        mp = self.mod_path(disc_path)
+        if os.path.isfile(mp):
+            os.remove(mp)
+
+    # ------------------------------------------------------------ audio overlay
+    # Replaced sounds are kept one file per sound in mods/_audio/<name in the MPK>
+    # and packed into DATA/AUDIO.MPK at build time (the archive is 145 MB).
+    AUDIO_PATH = 'DATA/AUDIO.MPK'
+
+    def audio_dir(self):
+        return os.path.join(self.mods, '_audio')
+
+    def audio_mod_path(self, name):
+        return os.path.join(self.audio_dir(), *name.lstrip('.#').split('/'))
+
+    def audio_mods(self):
+        out = {}
+        root = self.audio_dir()
+        for dp, dn, fn in os.walk(root):
+            for n in fn:
+                if n.endswith('.tmp'):
+                    continue
+                full = os.path.join(dp, n)
+                out[os.path.relpath(full, root).replace(chr(92), '/')] = full
+        return out
+
+    def modded_files(self):
+        out = []
+        for dp, dn, fn in os.walk(self.mods):
+            dn[:] = [x for x in dn if not x.startswith('_')]
+            for n in fn:
+                if n.endswith('.tmp'):
+                    continue
+                full = os.path.join(dp, n)
+                rel = os.path.relpath(full, self.mods).replace('\\', '/')
+                out.append(rel)
+        return sorted(out)
+
+    def list_dir(self, folder):
+        pre = folder.upper().rstrip('/') + '/'
+        return sorted(e.name for e in self.iso().files() if e.path.upper().startswith(pre)
+                      and '/' not in e.path[len(pre):])
+
+    # ------------------------------------------------------------ levels
+    def level_files(self, code, mp=False):
+        names = self.list_dir(code)
+
+        def pick(pattern):
+            for n in names:
+                if re.fullmatch(pattern, n, re.I):
+                    return f'{code}/{n}'
+            return None
+        if mp:
+            return {'objects': pick(r'MPOBJS\d?\.TXT'), 'npc': pick(r'MPNPC\d?\.TXT'),
+                    'pfx': pick(r'MPPFX\d?\.TXT'), 'ai': pick(re.escape(code) + r'\.AI')}
+        return {'objects': pick(r'OBJECTS\d?\.TXT'), 'npc': pick(r'NPC\d?\.TXT'),
+                'pfx': pick(r'PFX\d?\.TXT'), 'ai': pick(re.escape(code) + r'\.AI')}
+
+    def texture_archives(self):
+        out = []
+        for e in self.iso().files():
+            if e.path.upper().endswith('.PCK') or e.path.upper().endswith('.JNK'):
+                out.append(e.path)
+        return sorted(out)
+
+    def build(self, progress=None):
+        repl = {}
+        for rel in self.modded_files():
+            with open(os.path.join(self.mods, rel), 'rb') as f:
+                repl[rel] = f.read()
+            if rel.upper().endswith('.PCK'):
+                # level archives must keep the game's material/texture order (see leveledit.normalize)
+                from . import leveledit
+                fixed = leveledit.normalize_archive(repl[rel])
+                if fixed is not repl[rel]:
+                    repl[rel] = fixed
+                    self.write(rel, fixed)
+        am = self.audio_mods()
+        if am:
+            from . import audio
+            if progress:
+                progress(f'Packing {len(am)} replaced sound(s) into AUDIO.MPK...')
+            base = repl.get(self.AUDIO_PATH) or self.read(self.AUDIO_PATH, original=True)
+            byname = {e.name.lstrip('.#'): e.index for e in audio.parse(base)}
+            rp = {}
+            for name, full in am.items():
+                if name in byname:
+                    with open(full, 'rb') as f:
+                        rp[byname[name]] = f.read()
+            repl[self.AUDIO_PATH] = audio.build(base, rp)
+        out = self.settings['out_iso']
+        rep = isomod.build(self.settings['iso'], out, repl, progress)
+        return out, rep

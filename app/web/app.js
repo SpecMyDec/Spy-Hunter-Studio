@@ -1,0 +1,853 @@
+'use strict';
+/* Spy Hunter Studio front end. Talks to Python through window.pywebview.api. */
+
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === 'class') e.className = v;
+    else if (k.startsWith('on')) e.addEventListener(k.slice(2), v);
+    else if (k === 'html') e.innerHTML = v;
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
+  }
+  for (const k of kids.flat()) if (k !== null && k !== undefined) e.append(k.nodeType ? k : document.createTextNode(k));
+  return e;
+};
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+let API = null;
+async function call(name, ...args) {
+  const r = await API[name](...args);
+  if (r && r.error) { toast(r.error, true); throw new Error(r.error); }
+  return r;
+}
+let toastT = null;
+function toast(msg, err = false) {
+  const t = $('#toast');
+  t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
+  clearTimeout(toastT); toastT = setTimeout(() => t.className = '', err ? 6000 : 2600);
+}
+
+/* ================================================================ state / home */
+let STATE = null;
+function applyState(s) {
+  STATE = s;
+  $('#setIso').value = s.settings.iso || '';
+  $('#setPcsx2').value = s.settings.pcsx2 || '';
+  $('#setOut').value = s.settings.out_iso || '';
+  const st = $('#isoStatus');
+  st.textContent = s.iso_ok ? 'Spy Hunter (USA) disc found.' : s.iso_msg;
+  st.className = 'status ' + (s.iso_ok ? 'ok' : 'bad');
+  $('#modCount').textContent = `(${s.modded.length})`;
+  const ml = $('#modList'); ml.innerHTML = '';
+  if (!s.modded.length) ml.append(el('p', { class: 'dim' }, 'Nothing modded yet.'));
+  for (const f of s.modded) {
+    ml.append(el('div', { class: 'mf' }, el('span', {}, f),
+      el('button', { class: 'danger', onclick: async () => { applyState(await call('revert', f)); afterRevert(f); } }, 'Revert')));
+  }
+  $('#topstatus').textContent = s.iso_ok ? `${s.modded.length} modded file${s.modded.length === 1 ? '' : 's'} · workspace: ${s.workspace}` : s.iso_msg;
+}
+async function refreshState() { applyState(await call('state')); }
+function afterRevert(f) {
+  if (LV.data && Object.values(LV.data.files).includes(f)) loadLevel();
+  if (f === 'DATA/DAMAGE.TXT' && DMG.data) loadDamage();
+  if (f === 'DATA/TARGET.TXT' && TGT.data) loadTargets();
+  if (TEX.path === f) loadTexArchive(f);
+}
+
+/* ================================================================ navigation */
+const pageInit = {};
+function showPage(name) {
+  $$('nav a').forEach(a => a.classList.toggle('active', a.dataset.page === name));
+  $$('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + name));
+  if (pageInit[name] && !pageInit[name].done) { pageInit[name].done = true; pageInit[name](); }
+  if (name === 'levels') requestAnimationFrame(() => { resizeMap(); });
+}
+
+/* ================================================================ build / play */
+async function build() {
+  showPage('build');
+  const log = $('#buildLog');
+  log.textContent = 'Starting…';
+  $$('#btnBuild,#btnBuild2').forEach(b => b.disabled = true);
+  try {
+    await call('build_start');
+    for (;;) {
+      await new Promise(r => setTimeout(r, 500));
+      const j = await call('build_status');
+      log.textContent = j.log.join('\n');
+      if (j.done) { toast(j.error ? 'Build failed' : 'Modded ISO built', !!j.error); break; }
+    }
+  } finally { $$('#btnBuild,#btnBuild2').forEach(b => b.disabled = false); }
+}
+async function play(which) {
+  const r = await call('play', which);
+  toast('Starting PCSX2 with ' + r.iso);
+}
+
+/* ================================================================ LEVELS */
+const KIND_COLORS = {
+  StartPos: '#ffffff', AI: '#e0955a', Plane: '#d96bd0', Target: '#d9645a', Weapon: '#d9a94f',
+  Waypoint: '#5b9dd9', SatCom: '#6fbf7a', VanDrop: '#4fd1c5', Pfx: '#f2e35b', Sound: '#8c96a0',
+  Reverb: '#5f6870', Voice: '#a68fd6', Splash: '#7fb2ff',
+};
+const NPC_COLOR = '#9fc87a';
+KIND_COLORS.Traffic = NPC_COLOR;
+const POINT_KEYS = ['XYZ', 'TrigXYZ', 'BreakOffTrigXYZ', 'LeftXYZ', 'RightXYZ', 'EXYZ'];
+const DEFAULT_HIDDEN = new Set(['Sound', 'Reverb', 'Voice', 'SatCom']);
+const NEW_TEMPLATES = {
+  AI: [['Type', 'NPC_Sports_Car'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Speed', '40.000000'], ['Enabled', '1'], ['TrigXYZ', '']],
+  Target: [['Type', 'Yellow_Bouy'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
+  Weapon: [['Type', 'R_Mine'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Vel', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
+  Plane: [['Type', 'AttackHeli'], ['XYZ', ''], ['Enabled', '1'], ['TrigXYZ', '']],
+  Pfx: [['Type', 'explosion'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Scale', '1.000000'], ['Enabled', '1']],
+  SatCom: [['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
+  VanDrop: [['XYZ', ''], ['Last', '0'], ['Enabled', '1']],
+  StartPos: [['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
+  Traffic: [['Type', 'NPC_Sports_Car'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Speed', '40.000000'], ['Enabled', '1'], ['TrigXYZ', '']],
+};
+// traffic = AI blocks whose Type is a civilian NPC_ vehicle; shown, filtered and added as their own kind
+function isTraffic(b) { return b.kind === 'AI' && /^NPC_/.test(getField(b, 'Type') || ''); }
+function dispKind(b) { return isTraffic(b) ? 'Traffic' : b.kind; }
+
+const LV = { data: null, blocks: [], sel: -1, dirty: false, hidden: new Set(DEFAULT_HIDDEN),
+  view: { cx: 0, cy: 0, scale: 1 }, drag: null, handles: [], npc: null, pfx: null, multi: new Set(), anchor: -1 };
+
+function lvSetDirty(v) { LV.dirty = v; $('#lvDirty').textContent = v ? 'Unsaved changes' : ''; }
+
+async function initLevels() {
+  const sel = $('#lvSel');
+  for (const l of STATE.levels) sel.append(el('option', { value: l.code }, `${l.name} (${l.code})`));
+  sel.addEventListener('change', () => loadLevel());
+  $$('#lvMode button').forEach(b => b.addEventListener('click', () => {
+    $$('#lvMode button').forEach(x => x.classList.toggle('on', x === b)); loadLevel();
+  }));
+  $('#lvSave').addEventListener('click', saveLevel);
+  $$('#lvView button').forEach(b => b.addEventListener('click', () => {
+    $$('#lvView button').forEach(x => x.classList.toggle('on', x === b));
+    if (!window.V3D) return toast('The 3D view failed to load', true);
+    V3D.show(b.dataset.v === '3d');
+    if (b.dataset.v !== '3d') resizeMap();
+  }));
+  $('#lvRevert').addEventListener('click', async () => {
+    if (!confirm('Put this level back to the original game? Every saved change to it is thrown away, story and 2-player: objects, traffic, effects, geometry, props, water, the AI driving lines and a resize.')) return;
+    lvSetDirty(false);
+    const d = await call('level_revert', LV.data.code, LV.data.mp);
+    setLevel(d, false); refreshState();
+    toast(d.reverted && d.reverted.length ? `Level back to the original (${d.reverted.length} file${d.reverted.length > 1 ? 's' : ''} reverted)` : 'Level was already the original');
+  });
+  $('#objSearch').addEventListener('input', renderObjList);
+  $('#objAdd').addEventListener('click', addObject);
+  $$('#sideTabs button').forEach(b => b.addEventListener('click', () => {
+    $$('#sideTabs button').forEach(x => x.classList.toggle('on', x === b));
+    $$('.side .tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + b.dataset.tab));
+    if (b.dataset.tab === 'lib' && window.V3D) V3D.renderLibrary();
+    if (b.dataset.tab === 'world' && window.V3D) V3D.renderWorldTab();
+  }));
+  $('#npcAdd').addEventListener('click', () => {
+    if (!LV.npc) return toast('The game never loads a random-traffic list for this level. Place traffic as objects instead: Objects tab, Add \u2192 Traffic.', true);
+    LV.npc.push({ category: 'civilian', type: 'NPC_Sports_Car', count: 1 }); renderNpc(); lvSetDirty(true);
+  });
+  setupMap();
+  await loadLevel();
+}
+
+function levelMp() { return $('#lvMode button.on').dataset.mp === '1'; }
+
+async function loadLevel() {
+  if (LV.dirty && !confirm('Discard unsaved changes to this level?')) return;
+  const code = $('#lvSel').value;
+  const d = await call('level_load', code, levelMp());
+  setLevel(d, true);
+}
+
+function setLevel(d, frame) {
+  LV.data = d;
+  LV.blocks = d.blocks.map(b => ({ kind: b.kind, index: b.index, pre: b.pre, fields: b.fields.map(f => [...f]) }));
+  LV.npc = d.npc ? d.npc.map(r => ({ ...r })) : null;
+  LV.pfx = d.pfx ? d.pfx.map(r => ({ ...r })) : null;
+  LV.sel = -1; LV.multi = new Set(); LV.anchor = -1;
+  lvSetDirty(false);
+  // kind filters (traffic AI is its own chip, right after AI)
+  const korder = [...d.kinds]; korder.splice(korder.indexOf('AI') + 1, 0, 'Traffic');
+  const kinds = [...new Set(LV.blocks.map(dispKind))].sort((a, b) => korder.indexOf(a) - korder.indexOf(b));
+  const kf = $('#kindFilters'); kf.innerHTML = '';
+  for (const k of kinds) {
+    const n = LV.blocks.filter(b => dispKind(b) === k).length;
+    const lab = el('label', { class: LV.hidden.has(k) ? 'off' : '', title: `Show/hide ${k}` },
+      el('i', { style: `background:${KIND_COLORS[k] || '#aaa'}` }), `${k} ${n}`);
+    lab.addEventListener('click', () => {
+      if (LV.hidden.has(k)) LV.hidden.delete(k); else LV.hidden.add(k);
+      lab.classList.toggle('off', LV.hidden.has(k)); drawMap(); renderObjList();
+    });
+    kf.append(lab);
+  }
+  const ak = $('#addKind'); ak.innerHTML = '';
+  for (const k of Object.keys(NEW_TEMPLATES)) ak.append(el('option', { value: k }, k));
+  renderObjList(); renderEditor(); renderNpc(); renderPfx();
+  if (frame) frameAll();
+  drawMap();
+  if (window.V3D) V3D.levelChanged();
+}
+
+function blockColor(b) {
+  if (b.kind === 'AI' && /^NPC_/.test(getField(b, 'Type') || '')) return NPC_COLOR;
+  return KIND_COLORS[b.kind] || '#aaa';
+}
+function getField(b, k) { const f = b.fields.find(f => f[0] === k); return f ? f[1] : null; }
+function parseXYZ(s) {
+  if (!s) return null;
+  const v = s.trim().split(/\s+/).map(Number);
+  return v.length >= 2 && v.every(isFinite) ? v : null;
+}
+function fmt6(v) { return (Math.round(v * 1e6) / 1e6).toFixed(6); }
+function blockLabel(b) {
+  const t = getField(b, 'Type');
+  return t ? t : (b.kind === 'Waypoint' ? `objective ${getField(b, 'Objective') ?? ''}` : '');
+}
+
+function renderObjList() {
+  const q = $('#objSearch').value.trim().toLowerCase();
+  const list = $('#objList'); list.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  LV.blocks.forEach((b, i) => {
+    if (LV.hidden.has(dispKind(b))) return;
+    const t = blockLabel(b);
+    if (q && !(`${dispKind(b)} ${b.kind} ${t}`.toLowerCase().includes(q))) return;
+    frag.append(el('div', { class: 'it' + (LV.multi.has(i) ? ' sel' : '') + (i === LV.sel ? ' primary' : ''), 'data-i': i,
+      onclick: e => select(i, true, e.shiftKey ? 'range' : (e.ctrlKey || e.metaKey) ? 'toggle' : 'single') },
+      el('i', { style: `background:${blockColor(b)}` }), el('span', { class: 'k' }, isTraffic(b) ? `Traffic ${b.index}` : `${b.kind} ${b.index}`), el('span', { class: 't' }, t)));
+  });
+  list.append(frag);
+  const s = list.querySelector('.sel'); if (s) s.scrollIntoView({ block: 'nearest' });
+}
+
+function visibleOrder() {
+  const q = $('#objSearch').value.trim().toLowerCase();
+  return LV.blocks.map((b, i) => i).filter(i => {
+    const b = LV.blocks[i];
+    return !LV.hidden.has(dispKind(b)) && (!q || `${dispKind(b)} ${b.kind} ${blockLabel(b)}`.toLowerCase().includes(q));
+  });
+}
+function select(i, center = false, mode = 'single') {
+  if (mode === 'toggle' && i >= 0) {
+    if (LV.multi.has(i)) { LV.multi.delete(i); if (LV.sel === i) LV.sel = LV.multi.size ? [...LV.multi][LV.multi.size - 1] : -1; }
+    else { LV.multi.add(i); LV.sel = i; }
+    LV.anchor = i;
+  } else if (mode === 'range' && i >= 0 && LV.anchor >= 0) {
+    // everything listed between the last clicked object and this one
+    const order = visibleOrder();
+    let a = order.indexOf(LV.anchor), b = order.indexOf(i);
+    if (a < 0) a = b;
+    const [lo, hi] = a < b ? [a, b] : [b, a];
+    LV.multi = new Set(order.slice(lo, hi + 1));
+    LV.sel = i;
+  } else {
+    LV.sel = i; LV.multi = new Set(i >= 0 ? [i] : []); LV.anchor = i;
+  }
+  if (LV.sel >= 0 && LV.hidden.has(dispKind(LV.blocks[LV.sel]))) { LV.hidden.delete(dispKind(LV.blocks[LV.sel])); setLevelFiltersUI(); }
+  renderObjList(); renderEditor(); updateSelInfo();
+  if (center && i >= 0) {
+    const p = parseXYZ(getField(LV.blocks[i], 'XYZ')) || parseXYZ(getField(LV.blocks[i], 'LeftXYZ'));
+    if (p) { LV.view.cx = p[0]; LV.view.cy = p[1]; }
+  }
+  drawMap();
+}
+function updateSelInfo() {
+  const box = $('#selInfo'); if (!box) return;
+  const n = LV.multi.size;
+  if (!n || LV.sel < 0) { box.textContent = 'Nothing selected'; box.className = 'selbadge none'; return; }
+  const b = LV.blocks[LV.sel];
+  const name = `${isTraffic(b) ? 'Traffic' : b.kind} ${b.index}${blockLabel(b) ? ' \u00b7 ' + blockLabel(b) : ''}`;
+  box.textContent = n > 1 ? `${n} objects selected \u00b7 last: ${name}` : `Selected: ${name}`;
+  box.className = 'selbadge';
+}
+function setLevelFiltersUI() {
+  $$('#kindFilters label').forEach(l => {
+    const k = l.textContent.replace(/\s\d+$/, ''); l.classList.toggle('off', LV.hidden.has(k));
+  });
+}
+
+function typeOptions(kind) {
+  const lt = (LV.data.level_types[kind] || []);
+  const all = (LV.data.all_types[kind] || []).filter(t => !lt.includes(t));
+  return { lt, all };
+}
+
+function renderEditor() {
+  const box = $('#objEdit'); box.innerHTML = '';
+  if (LV.sel < 0) { box.append(el('p', { class: 'dim' }, 'Click a marker on the map or an entry in the list. Ctrl+click adds or removes one; click one entry then Shift+click another to select everything listed between them.')); return; }
+  if (LV.multi.size > 1) box.append(el('div', { class: 'multibar' },
+    el('b', {}, `${LV.multi.size} objects selected`),
+    el('button', { onclick: duplicateSel }, 'Duplicate all (Ctrl+D)'),
+    el('button', { class: 'danger', onclick: deleteSel }, 'Delete all (Del)'),
+    el('span', { class: 'dim small' }, 'Drag one of them on the map, or with the 3D gizmo, to move them all. The fields below are the last one clicked.')));
+  const b = LV.blocks[LV.sel];
+  box.append(el('h3', {}, `${b.kind} ${b.index}`, el('span', { class: 'dim' }, '  ' + (blockLabel(b) || ''))));
+  const kv = el('div', { class: 'kv' });
+  const tcur = getField(b, 'Type');
+  if (b.kind === 'AI' && tcur && !(LV.data.level_types.AI || []).includes(tcur) && (LV.data.all_types.AI || []).includes(tcur))
+    box.append(el('p', { class: 'hint' }, `${tcur} comes from another level. When you save, its vehicle (model, wheels, wreck pieces, animation and textures) is copied into this level so the game can build it.`));
+  b.fields.forEach((f, fi) => {
+    let input;
+    if (f[0] === 'Type' && (LV.data.all_types[b.kind] || []).length) {
+      const { lt, all } = typeOptions(b.kind);
+      input = el('select', {});
+      const g1 = el('optgroup', { label: 'Used in this level' }), g2 = el('optgroup', { label: b.kind === 'AI' ? 'Other levels (copied into this level when you save)' : 'Other levels (model may not be loaded here)' });
+      for (const t of lt) g1.append(el('option', { value: t }, t));
+      for (const t of all) g2.append(el('option', { value: t }, t));
+      if (![...lt, ...all].includes(f[1])) g1.append(el('option', { value: f[1] }, f[1]));
+      input.append(g1); if (all.length) input.append(g2);
+      input.value = f[1];
+      input.addEventListener('change', () => { f[1] = input.value; changed(); renderEditor(); });
+    } else {
+      input = el('input', { value: f[1], spellcheck: 'false' });
+      input.addEventListener('change', () => { f[1] = input.value.trim(); changed(); });
+    }
+    kv.append(el('div', { class: 'key', title: f[0] }, f[0]), input,
+      el('button', { class: 'x', title: 'Remove this line', onclick: () => { b.fields.splice(fi, 1); changed(); renderEditor(); } }, '×'));
+  });
+  box.append(kv);
+  // type not used in this level -> warn
+  const t = getField(b, 'Type');
+  if (t && LV.data.level_types[b.kind] && !LV.data.level_types[b.kind].includes(t))
+    box.append(el('div', { class: 'warnline' }, `⚠ ${t} is not used anywhere in this level originally. Its model may not be in this level's archive; test it in game.`));
+  const addRow = el('div', { class: 'row gap', style: 'margin-top:8px' });
+  const keySel = el('select', {});
+  for (const k of ['TrigXYZ', 'Objective', 'Speed', 'Enabled', 'BreakOffTrigXYZ', 'Attack', 'Attack Distance', 'Formation', 'Scale', 'Vel'])
+    keySel.append(el('option', { value: k }, k));
+  addRow.append(keySel, el('button', {
+    onclick: () => {
+      const k = keySel.value; let v = '0';
+      if (k.endsWith('XYZ')) { const p = parseXYZ(getField(b, 'XYZ')) || [LV.view.cx, LV.view.cy, 0]; v = [p[0] + 30, p[1], p[2] || 0].map(fmt6).join(' '); }
+      if (k === 'Vel') v = '0.000000 0.000000 0.000000';
+      b.fields.push([k, v]); changed(); renderEditor();
+    }
+  }, 'Add line'));
+  box.append(addRow);
+  box.append(el('div', { class: 'row gap', style: 'margin-top:10px' },
+    el('button', { onclick: duplicateSel }, 'Duplicate'),
+    el('button', { class: 'danger', onclick: deleteSel }, 'Delete'),
+    el('button', { onclick: () => frameSel() }, 'Frame')));
+  box.append(el('p', { class: 'hint' },
+    'XYZ = position (Z is height), HPR = heading/pitch/roll in degrees, TrigXYZ = where the player must reach before this object appears (the square markers). New objects get the next free number of their kind.'));
+}
+function changed() { lvSetDirty(true); renderObjList(); drawMap(); }
+
+function duplicateSel() {
+  if (LV.sel < 0) return;
+  const ids = [...LV.multi].sort((a, b) => a - b);
+  const copies = [];
+  for (const i of ids) {
+    const b = LV.blocks[i];
+    const c = { kind: b.kind, index: -1, pre: '\n', fields: b.fields.map(f => [...f]) };
+    for (const f of c.fields) if (POINT_KEYS.includes(f[0])) {
+      const p = parseXYZ(f[1]); if (p) { p[0] += 25; f[1] = p.map(fmt6).join(' '); }
+    }
+    copies.push(c);
+  }
+  // copies go after the last selected block, then become the selection
+  const at = ids[ids.length - 1] + 1;
+  LV.blocks.splice(at, 0, ...copies);
+  renumber();
+  LV.multi = new Set(copies.map((c, k) => at + k)); LV.sel = at + copies.length - 1; LV.anchor = LV.sel;
+  renderObjList(); renderEditor(); updateSelInfo(); changed();
+  toast(copies.length > 1 ? `Duplicated ${copies.length} objects` : 'Duplicated');
+}
+function deleteSel() {
+  if (LV.sel < 0) return;
+  const ids = [...LV.multi].sort((a, b) => b - a);
+  for (const i of ids) LV.blocks.splice(i, 1);
+  LV.sel = -1; LV.multi = new Set(); LV.anchor = -1;
+  renderEditor(); updateSelInfo(); changed();
+  if (ids.length > 1) toast(`Deleted ${ids.length} objects`);
+}
+function selectAllObjects() {
+  const order = visibleOrder();
+  if (!order.length) return;
+  LV.multi = new Set(order); LV.sel = order[order.length - 1]; LV.anchor = order[0];
+  renderObjList(); renderEditor(); updateSelInfo(); drawMap();
+  toast(`Selected all ${order.length} listed objects`);
+}
+function moveSelectedBy(dx, dy, dz, except) {
+  // move every point (position, triggers...) of the other selected objects by the same amount
+  for (const i of LV.multi) {
+    if (i === except) continue;
+    for (const f of LV.blocks[i].fields) if (POINT_KEYS.includes(f[0])) {
+      const p = parseXYZ(f[1]); if (!p) continue;
+      p[0] += dx; p[1] += dy; if (p.length > 2) p[2] += dz;
+      f[1] = p.map(fmt6).join(' ');
+    }
+  }
+}
+function renumber() {
+  // new blocks (index -1) get the next free index of their kind; existing ones keep theirs
+  // (the game ships with gaps, e.g. EN2 has no AI 1)
+  const top = {};
+  for (const b of LV.blocks) if (b.index >= 0) top[b.kind] = Math.max(top[b.kind] ?? -1, b.index);
+  for (const b of LV.blocks) if (b.index < 0) { top[b.kind] = (top[b.kind] ?? -1) + 1; b.index = top[b.kind]; }
+}
+function addObject() {
+  const pick = $('#addKind').value;
+  const tpl = NEW_TEMPLATES[pick];
+  const kind = pick === 'Traffic' ? 'AI' : pick;
+  if (window.V3D && V3D.isVisible()) { const c = V3D.center(); LV.view.cx = c[0]; LV.view.cy = c[1]; }
+  const z = nearestTrackZ(LV.view.cx, LV.view.cy);
+  const c = { kind, index: -1, pre: '\n', fields: tpl.map(([k, v]) => [k, v]) };
+  for (const f of c.fields) {
+    if (f[0] === 'XYZ') f[1] = [LV.view.cx, LV.view.cy, z].map(fmt6).join(' ');
+    if (f[0] === 'TrigXYZ') f[1] = [LV.view.cx - 60, LV.view.cy, z].map(fmt6).join(' ');
+    if (f[0] === 'Type') {
+      const { lt, all } = typeOptions(kind);
+      const pool = pick === 'Traffic' ? [...lt, ...all].filter(t => /^NPC_/.test(t)) : lt.filter(t => !/^NPC_/.test(t));
+      if (pool.length) f[1] = pool[0]; else if (lt.length && pick !== 'Traffic') f[1] = lt[0];
+    }
+  }
+  // insert after the last block of that kind (keeps the file grouped like the original)
+  let at = -1; LV.blocks.forEach((b, i) => { if (b.kind === kind) at = i; });
+  if (at < 0) at = LV.blocks.length - 1;
+  LV.blocks.splice(at + 1, 0, c);
+  LV.hidden.delete(pick); LV.hidden.delete(kind); setLevelFiltersUI();
+  renumber(); select(at + 1); changed();
+  toast(`Added ${pick} at the map centre. Drag it where you want it.`);
+}
+function nearestTrackZ(x, y) {
+  let best = 1e18, z = 0;
+  for (const s of LV.data.splines) for (const p of s) {
+    const d = (p[0] - x) ** 2 + (p[1] - y) ** 2; if (d < best) { best = d; z = p[2]; }
+  }
+  return z;
+}
+
+async function saveLevel() {
+  const r = await call('level_save', LV.data.code, LV.data.mp, LV.blocks, LV.npc, LV.pfx);
+  lvSetDirty(false);
+  refreshState();
+  let msg = r.changed.length ? 'Saved: ' + r.changed.join(', ') : 'Saved (matches the original, so nothing is modded)';
+  if (r.imported && r.imported.length) msg += ' · copied in from other levels: ' + r.imported.map(([t, src]) => `${t} (${src})`).join(', ');
+  toast(msg);
+  if (r.imported && r.imported.length && window.V3D) V3D.levelChanged();
+}
+
+/* ---------- traffic + effects tables */
+function renderNpc() {
+  const box = $('#npcTable'); box.innerHTML = '';
+  if (!LV.npc) {
+    box.append(el('p', { class: 'dim' }, 'This level has no random-traffic list, and the game never loads one for it (the program only reads NPC.TXT for the other levels).'),
+      el('p', { class: 'hint' }, 'You can still put traffic here: on the Objects tab choose Add \u2192 Traffic. Each one is a civilian vehicle that drives from where you place it.'),
+      el('button', { onclick: () => { document.querySelector('#sideTabs [data-tab="objs"]').click(); $('#addKind').value = 'Traffic'; } }, 'Add traffic as an object\u2026'));
+    $('#npcAdd').disabled = true;
+    return;
+  }
+  $('#npcAdd').disabled = false;
+  const tb = el('table', { class: 't' }, el('tr', {}, el('th', {}, 'Category'), el('th', {}, 'Type'), el('th', {}, 'Max'), el('th', {})));
+  const types = [...new Set([...(LV.data.all_types.AI || []), ...(LV.data.all_types.Plane || []), ...LV.npc.map(r => r.type)])].sort();
+  LV.npc.forEach((r, i) => {
+    const cat = el('select', {}); for (const c of ['civilian', 'enemy', 'plane']) cat.append(el('option', { value: c }, c));
+    if (!['civilian', 'enemy', 'plane'].includes(r.category)) cat.append(el('option', { value: r.category }, r.category));
+    cat.value = r.category; cat.onchange = () => { r.category = cat.value; lvSetDirty(true); };
+    const ty = el('select', {}); for (const t of types) ty.append(el('option', { value: t }, t));
+    ty.value = r.type; ty.onchange = () => { r.type = ty.value; lvSetDirty(true); };
+    const n = el('input', { type: 'number', min: 0, value: r.count }); n.onchange = () => { r.count = Math.max(0, parseInt(n.value) || 0); lvSetDirty(true); };
+    tb.append(el('tr', {}, el('td', {}, cat), el('td', {}, ty), el('td', { class: 'n' }, n),
+      el('td', {}, el('button', { class: 'x', onclick: () => { LV.npc.splice(i, 1); renderNpc(); lvSetDirty(true); } }, '×'))));
+  });
+  box.append(tb);
+}
+function renderPfx() {
+  const box = $('#pfxTable'); box.innerHTML = '';
+  if (!LV.pfx) { box.append(el('p', { class: 'dim' }, 'This level has no effects list.')); return; }
+  const tb = el('table', { class: 't' }, el('tr', {}, el('th', {}, 'Effect'), el('th', {}, 'Reserved')));
+  for (const r of LV.pfx) {
+    const n = el('input', { type: 'number', min: 0, value: r.count });
+    n.onchange = () => { r.count = Math.max(0, parseInt(n.value) || 0); lvSetDirty(true); };
+    tb.append(el('tr', {}, el('td', {}, r.name), el('td', { class: 'n' }, n)));
+  }
+  box.append(tb);
+}
+
+/* ---------- map */
+let canvas, ctx;
+function setupMap() {
+  canvas = $('#map'); ctx = canvas.getContext('2d');
+  new ResizeObserver(() => resizeMap()).observe(canvas.parentElement);
+  canvas.addEventListener('wheel', e => {
+    e.preventDefault();
+    const [wx, wy] = toWorld(e.offsetX, e.offsetY);
+    const k = Math.exp(-e.deltaY * 0.0015);
+    LV.view.scale = Math.min(50, Math.max(0.005, LV.view.scale * k));
+    const [nx, ny] = toWorld(e.offsetX, e.offsetY);
+    LV.view.cx += wx - nx; LV.view.cy += wy - ny;
+    drawMap();
+  }, { passive: false });
+  canvas.addEventListener('mousedown', e => {
+    const h = hitTest(e.offsetX, e.offsetY);
+    if (h) {
+      if (e.ctrlKey || e.shiftKey || e.metaKey) { select(h.bi, false, 'toggle'); return; }
+      if (!LV.multi.has(h.bi)) select(h.bi); else { LV.sel = h.bi; renderObjList(); renderEditor(); updateSelInfo(); }
+      LV.drag = { type: 'handle', h, sx: e.offsetX, sy: e.offsetY, moved: false };
+    } else {
+      LV.drag = { type: 'pan', sx: e.offsetX, sy: e.offsetY, cx: LV.view.cx, cy: LV.view.cy, moved: false };
+      canvas.style.cursor = 'grabbing';
+    }
+  });
+  window.addEventListener('mousemove', e => {
+    const r = canvas.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    if (x >= 0 && y >= 0 && x <= r.width && y <= r.height) {
+      const [wx, wy] = toWorld(x, y); $('#mapCoords').textContent = `X ${wx.toFixed(1)}  Y ${wy.toFixed(1)}`;
+    }
+    const d = LV.drag; if (!d) return;
+    if (Math.abs(x - d.sx) + Math.abs(y - d.sy) > 3) d.moved = true;
+    if (d.type === 'pan') {
+      LV.view.cx = d.cx - (x - d.sx) / LV.view.scale;
+      LV.view.cy = d.cy + (y - d.sy) / LV.view.scale;
+      drawMap();
+    } else if (d.moved) {
+      const [wx, wy] = toWorld(x, y);
+      const b = LV.blocks[d.h.bi], f = b.fields[d.h.fi];
+      const p = parseXYZ(f[1]) || [0, 0, 0];
+      const dx = wx - p[0], dy = wy - p[1];
+      p[0] = wx; p[1] = wy;
+      f[1] = p.map(fmt6).join(' ');
+      if (LV.multi.size > 1) {
+        // a group drag moves all of the dragged object's points and every other selected object
+        for (const g of b.fields) if (g !== f && POINT_KEYS.includes(g[0])) {
+          const q = parseXYZ(g[1]); if (q) { q[0] += dx; q[1] += dy; g[1] = q.map(fmt6).join(' '); }
+        }
+        moveSelectedBy(dx, dy, 0, d.h.bi);
+      }
+      lvSetDirty(true); drawMap();
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    const d = LV.drag; LV.drag = null; canvas.style.cursor = 'grab';
+    if (!d) return;
+    if (d.type === 'pan' && !d.moved) { select(-1); }
+    if (d.type === 'handle' && d.moved) renderEditor();
+  });
+  window.addEventListener('keydown', e => {
+    if (!$('#page-levels').classList.contains('active')) return;
+    if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+    if (e.key === 'Delete' && LV.sel >= 0) { deleteSel(); e.preventDefault(); }
+    if ((e.key === 'd' || e.key === 'D') && e.ctrlKey) { duplicateSel(); e.preventDefault(); }
+    if ((e.key === 'a' || e.key === 'A') && e.ctrlKey) {
+      e.preventDefault();
+      if (window.V3D && V3D.isVisible() && V3D.selectAll()) return;      // 3D: by the Click picks mode
+      selectAllObjects();
+    }
+    if (e.key === 'f' || e.key === 'F') { if (window.V3D && V3D.isVisible()) { if (document.activeElement.tagName !== 'CANVAS') V3D.frame(); } else LV.sel >= 0 ? frameSel() : frameAll(); }
+    if (e.key === 's' && e.ctrlKey) { saveLevel(); e.preventDefault(); }
+  });
+}
+function resizeMap() {
+  if (!canvas) return;
+  const r = canvas.parentElement.getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, r.width * dpr); canvas.height = Math.max(1, r.height * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawMap();
+}
+function cw() { return canvas.width / (window.devicePixelRatio || 1); }
+function ch() { return canvas.height / (window.devicePixelRatio || 1); }
+function toScreen(x, y) { return [(x - LV.view.cx) * LV.view.scale + cw() / 2, -(y - LV.view.cy) * LV.view.scale + ch() / 2]; }
+function toWorld(sx, sy) { return [(sx - cw() / 2) / LV.view.scale + LV.view.cx, -(sy - ch() / 2) / LV.view.scale + LV.view.cy]; }
+function frameBox(x0, y0, x1, y1) {
+  LV.view.cx = (x0 + x1) / 2; LV.view.cy = (y0 + y1) / 2;
+  LV.view.scale = Math.min(cw() / Math.max(50, x1 - x0), ch() / Math.max(50, y1 - y0)) * 0.9;
+}
+function frameAll() {
+  const xs = [], ys = [];
+  for (const s of LV.data.splines) for (const p of s) { xs.push(p[0]); ys.push(p[1]); }
+  for (const b of LV.blocks) { const p = parseXYZ(getField(b, 'XYZ')); if (p) { xs.push(p[0]); ys.push(p[1]); } }
+  if (!xs.length) return;
+  frameBox(Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)); drawMap();
+}
+function frameSel() {
+  if (LV.sel < 0) return frameAll();
+  const b = LV.blocks[LV.sel]; const xs = [], ys = [];
+  for (const f of b.fields) if (POINT_KEYS.includes(f[0])) { const p = parseXYZ(f[1]); if (p) { xs.push(p[0]); ys.push(p[1]); } }
+  if (!xs.length) return;
+  frameBox(Math.min(...xs) - 150, Math.min(...ys) - 150, Math.max(...xs) + 150, Math.max(...ys) + 150); drawMap();
+}
+
+function drawMap() {
+  if (window.V3D) V3D.blocksChanged();
+  if (!ctx || !LV.data) return;
+  const W = cw(), H = ch();
+  ctx.clearRect(0, 0, W, H);
+  // grid
+  const step = niceStep(120 / LV.view.scale);
+  ctx.strokeStyle = '#1f2427'; ctx.lineWidth = 1; ctx.beginPath();
+  const [wx0, wy1] = toWorld(0, 0), [wx1, wy0] = toWorld(W, H);
+  for (let x = Math.floor(wx0 / step) * step; x < wx1; x += step) { const [sx] = toScreen(x, 0); ctx.moveTo(sx, 0); ctx.lineTo(sx, H); }
+  for (let y = Math.floor(wy0 / step) * step; y < wy1; y += step) { const [, sy] = toScreen(0, y); ctx.moveTo(0, sy); ctx.lineTo(W, sy); }
+  ctx.stroke();
+  // track
+  ctx.strokeStyle = '#4a5a8a'; ctx.lineWidth = Math.max(1.5, Math.min(10, 12 * LV.view.scale)); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  for (const s of LV.data.splines) {
+    ctx.beginPath();
+    s.forEach((p, i) => { const [x, y] = toScreen(p[0], p[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+    ctx.stroke();
+  }
+  LV.handles = [];
+  const r = Math.max(3.5, Math.min(8, 6 * Math.sqrt(LV.view.scale)));
+  const order = LV.blocks.map((b, i) => i).filter(i => !LV.multi.has(i));
+  for (const i of LV.multi) order.push(i);
+  for (const bi of order) {
+    const b = LV.blocks[bi];
+    if (LV.hidden.has(dispKind(b))) continue;
+    const isSel = LV.multi.has(bi), col = blockColor(b);
+    const pts = [];
+    b.fields.forEach((f, fi) => { if (POINT_KEYS.includes(f[0])) { const p = parseXYZ(f[1]); if (p) pts.push({ key: f[0], fi, p }); } });
+    const main = pts.find(q => q.key === 'XYZ');
+    // links: main -> triggers, left <-> right
+    ctx.setLineDash([4, 4]); ctx.lineWidth = isSel ? 1.5 : 1; ctx.strokeStyle = isSel ? '#fff' : col + '88';
+    const L = pts.find(q => q.key === 'LeftXYZ'), R = pts.find(q => q.key === 'RightXYZ');
+    if (L && R) { ctx.setLineDash([]); ctx.lineWidth = isSel ? 3 : 2; ctx.strokeStyle = isSel ? '#fff' : col; line(L.p, R.p); ctx.setLineDash([4, 4]); ctx.lineWidth = 1; }
+    if (main && (isSel || b.kind !== 'AI' || pts.length < 6)) for (const q of pts) if (q !== main && /Trig|EXYZ/.test(q.key)) { ctx.strokeStyle = isSel ? '#fff' : col + '55'; line(main.p, q.p); }
+    ctx.setLineDash([]);
+    for (const q of pts) {
+      const [x, y] = toScreen(q.p[0], q.p[1]);
+      if (x < -20 || y < -20 || x > W + 20 || y > H + 20) continue;
+      ctx.fillStyle = col; ctx.strokeStyle = isSel ? '#fff' : '#000';
+      ctx.lineWidth = isSel ? 2 : 1;
+      if (q.key === 'XYZ') {
+        ctx.beginPath(); ctx.arc(x, y, isSel ? r + 2 : r, 0, 7); ctx.fill(); ctx.stroke();
+        const hpr = parseXYZ(getField(b, 'HPR'));
+        if (hpr && b.kind !== 'Target') {
+          const a = hpr[0] * Math.PI / 180, len = r + 9;
+          ctx.strokeStyle = isSel ? '#fff' : col; ctx.lineWidth = 2; ctx.beginPath();
+          ctx.moveTo(x, y); ctx.lineTo(x - Math.sin(a) * len, y - Math.cos(a) * len); ctx.stroke();
+        }
+      } else if (/Trig/.test(q.key)) {
+        if (!isSel && !(b.kind !== 'AI')) { if (LV.view.scale < 0.6) continue; }
+        const s = isSel ? 5 : 3.5; ctx.fillStyle = isSel ? col : '#15181a'; ctx.strokeStyle = col;
+        ctx.lineWidth = 1.5; ctx.fillRect(x - s, y - s, 2 * s, 2 * s); ctx.strokeRect(x - s, y - s, 2 * s, 2 * s);
+      } else {
+        ctx.beginPath(); ctx.arc(x, y, isSel ? 5 : 3.5, 0, 7); ctx.fill(); ctx.stroke();
+      }
+      LV.handles.push({ bi, fi: q.fi, x, y, main: q.key === 'XYZ' });
+    }
+    if (isSel && main) {
+      const [x, y] = toScreen(main.p[0], main.p[1]);
+      ctx.font = '12px Segoe UI'; ctx.fillStyle = '#fff';
+      ctx.fillText(`${b.kind} ${b.index} ${blockLabel(b)}`, x + 12, y - 10);
+    }
+  }
+  // scale bar
+  ctx.fillStyle = '#98a2a9'; ctx.font = '11px Consolas';
+  const px = step * LV.view.scale;
+  ctx.fillRect(14, 14, px, 2); ctx.fillText(`${step} units`, 14, 30);
+}
+function line(a, b) { const [x0, y0] = toScreen(a[0], a[1]), [x1, y1] = toScreen(b[0], b[1]); ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke(); }
+function niceStep(v) { const p = Math.pow(10, Math.floor(Math.log10(v))); for (const m of [1, 2, 5, 10]) if (m * p >= v) return m * p; return 10 * p; }
+function hitTest(x, y) {
+  let best = null, bd = 100;
+  for (let i = LV.handles.length - 1; i >= 0; i--) {
+    const h = LV.handles[i]; const d = (h.x - x) ** 2 + (h.y - y) ** 2;
+    const bonus = h.bi === LV.sel ? -20 : 0;
+    if (d + bonus < bd) { bd = d + bonus; best = h; }
+  }
+  return best;
+}
+
+/* ================================================================ DAMAGE */
+const DMG = { data: null };
+async function loadDamage() {
+  DMG.data = await call('damage_load');
+  DMG.rows = DMG.data.rows.map(r => ({ ...r, values: [...r.values] }));
+  renderDamage();
+}
+function renderDamage() {
+  const d = DMG.data, box = $('#dmgGrid'); box.innerHTML = '';
+  const orig = Object.fromEntries(d.original.map(r => [r.line, r.values]));
+  const tb = el('table');
+  const hr = el('tr', {}, el('th', { class: 'rowh' }, 'Enemy class'));
+  d.weapons.forEach(w => hr.append(el('th', { title: d.hints[w] ? `${w}: ${d.hints[w]} (best guess)` : w }, w)));
+  tb.append(hr);
+  DMG.rows.forEach(r => {
+    const tr = el('tr', {}, el('td', { class: 'rowh' }, r.enemy, el('span', {}, '  ' + r.note)));
+    r.values.forEach((v, k) => {
+      const inp = el('input', { value: v, title: `${r.enemy} × ${d.weapons[k] || k}` });
+      const mark = () => {
+        inp.classList.toggle('zero', parseFloat(inp.value) === 0);
+        inp.classList.toggle('chg', parseFloat(inp.value) !== parseFloat((orig[r.line] || [])[k]));
+      };
+      inp.addEventListener('change', () => {
+        const n = parseFloat(inp.value); if (!isFinite(n)) { inp.value = r.values[k]; return; }
+        r.values[k] = String(n); mark(); $('#dmgDirty').textContent = 'Unsaved changes';
+      });
+      mark(); tr.append(el('td', {}, inp));
+    });
+    tb.append(tr);
+  });
+  box.append(tb);
+  $('#dmgDirty').textContent = d.modded ? 'Modded' : '';
+}
+
+/* ================================================================ TARGETS */
+const TGT = { data: null, sel: 0 };
+async function loadTargets() {
+  TGT.data = await call('targets_load');
+  TGT.orig = JSON.parse(JSON.stringify(TGT.data.blocks));
+  renderTgtList(); renderTgtEdit();
+  $('#tgtDirty').textContent = TGT.data.modded ? 'Modded' : '';
+}
+function tgtName(b) { const f = b.fields.find(f => f.key === 'Name'); return f ? f.value : b.header; }
+function renderTgtList() {
+  const q = $('#tgtSearch').value.toLowerCase(), box = $('#tgtList'); box.innerHTML = '';
+  TGT.data.blocks.forEach((b, i) => {
+    const n = tgtName(b), ty = (b.fields.find(f => f.key === 'Type') || {}).value || '';
+    if (q && !(n + ' ' + ty).toLowerCase().includes(q)) return;
+    box.append(el('div', { class: 'it' + (i === TGT.sel ? ' sel' : ''), onclick: () => { TGT.sel = i; renderTgtList(); renderTgtEdit(); } },
+      el('span', { class: 't' }, n), el('span', { class: 'dim', style: 'margin-left:auto' }, ty)));
+  });
+}
+const TGT_CHOICES = {
+  Type: ['INDESTRUCTIBLE', 'SMALL', 'LARGE'], AnimType: ['MANUAL', 'REPEAT'], AnimDirection: ['FORWARD', 'BACKWARD'],
+  ExplosionType: ['NONE', 'EXPLOSION', 'BIG_EXPLOSION', 'GREEN_EXPLOSION'], SoundType: ['ONCE', 'ALWAYS', 'LOOP', 'LOOPLINE'],
+};
+function renderTgtEdit() {
+  const box = $('#tgtEdit'); box.innerHTML = '';
+  const b = TGT.data.blocks[TGT.sel]; if (!b) return;
+  const o = TGT.orig[TGT.sel];
+  box.append(el('h2', {}, tgtName(b)));
+  const kv = el('div', { class: 'kv', style: 'max-width:620px' });
+  b.fields.forEach((f, i) => {
+    let inp;
+    const ch = TGT_CHOICES[f.key];
+    if (ch) {
+      inp = el('select', {}); for (const c of new Set([...ch, f.value.trim()])) inp.append(el('option', { value: c }, c));
+      inp.value = f.value.trim();
+    } else inp = el('input', { value: f.value, spellcheck: 'false' });
+    const mark = () => inp.classList.toggle('chg', inp.value.trim() !== o.fields[i].value.trim());
+    inp.addEventListener('change', () => { f.value = inp.value.trim(); mark(); $('#tgtDirty').textContent = 'Unsaved changes'; renderTgtList(); });
+    mark();
+    kv.append(el('div', { class: 'key' }, f.key), inp, el('span'));
+  });
+  box.append(kv);
+  box.append(el('p', { class: 'hint' }, 'Type: SMALL / LARGE targets can be destroyed, INDESTRUCTIBLE ones can\'t. Model is the model file name inside the level archives; renaming it only works if that model exists in the level.'));
+}
+
+/* ================================================================ TEXTURES */
+const TEX = { path: null, items: [], sel: -1, thumbs: {} };
+async function initTextures() {
+  const arcs = await call('tex_archives');
+  const sel = $('#texArc'); sel.innerHTML = '';
+  const nice = Object.fromEntries(STATE.levels.map(l => [l.code, l.name]));
+  for (const a of arcs) {
+    const [dir, file] = a.path.split('/');
+    let label = a.path;
+    if (nice[dir]) {
+      const mp = /^MP/.test(file), d = /D\.PCK$/.test(file);
+      label = `${nice[dir]}${mp ? ' 2P' : ''} · ${d ? 'vehicles & props' : 'world'} (${a.path})`;
+    } else if (a.path === 'DATA/MENU.PCK') label = `Menus (${a.path})`;
+    else if (a.path === 'DATA/SYSTEM.PCK') label = `HUD font & messages (${a.path})`;
+    sel.append(el('option', { value: a.path }, label + (a.modded ? '  ✎' : '')));
+  }
+  sel.addEventListener('change', () => loadTexArchive(sel.value));
+  $('#texSearch').addEventListener('input', renderTexGrid);
+  $('#texExportAll').addEventListener('click', async () => {
+    const r = await call('tex_export_all', TEX.path); if (!r.cancelled) toast(`Exported ${r.count} textures to ${r.saved}`);
+  });
+  $('#texImportFolder').addEventListener('click', async () => {
+    const r = await call('tex_import_folder', TEX.path); if (!r.cancelled) { toast(`Imported ${r.count} textures`); loadTexArchive(TEX.path); refreshState(); }
+  });
+  $('#texRevert').addEventListener('click', async () => {
+    if (!confirm('Put back every original texture in this archive?')) return;
+    applyState(await call('revert', TEX.path)); loadTexArchive(TEX.path); toast('Archive reverted');
+  });
+  sel.value = 'DATA/MENU.PCK';
+  await loadTexArchive(sel.value);
+}
+async function loadTexArchive(path) {
+  TEX.path = path; TEX.thumbs = {}; TEX.sel = -1;
+  $('#texGrid').innerHTML = '<p class="dim">Loading…</p>';
+  const r = await call('tex_list', path);
+  TEX.items = r.items;
+  renderTexGrid(); renderTexInfo();
+  // thumbnails in batches
+  for (let s = 0; s < TEX.items.length; s += 24) {
+    if (TEX.path !== path) return;
+    const t = await call('tex_thumbs', path, s, 24, 96);
+    if (TEX.path !== path) return;
+    t.images.forEach((src, k) => {
+      TEX.thumbs[s + k] = src;
+      const img = $(`#texGrid .tx[data-i="${s + k}"] img`); if (img) img.src = src;
+    });
+  }
+}
+function renderTexGrid() {
+  const q = $('#texSearch').value.toLowerCase(), g = $('#texGrid'); g.innerHTML = '';
+  const frag = document.createDocumentFragment();
+  for (const t of TEX.items) {
+    if (q && !t.full.toLowerCase().includes(q)) continue;
+    frag.append(el('div', { class: 'tx' + (t.i === TEX.sel ? ' sel' : ''), 'data-i': t.i, title: t.full, onclick: () => { TEX.sel = t.i; $$('.tx').forEach(x => x.classList.toggle('sel', +x.dataset.i === t.i)); renderTexInfo(); } },
+      el('div', { class: 'im' }, el('img', { src: TEX.thumbs[t.i] || 'data:image/gif;base64,R0lGODlhAQABAAAAACw=' })),
+      el('div', { class: 'nm' }, t.name), el('div', { class: 'sz' }, `${t.w}×${t.h} ${t.fmt}`)));
+  }
+  g.append(frag);
+}
+async function renderTexInfo() {
+  const box = $('#texInfo'); box.innerHTML = '';
+  if (TEX.sel < 0) { box.append(el('p', { class: 'dim' }, `${TEX.items.length} textures in ${TEX.path}. Pick one to preview, export or replace it.`)); return; }
+  const t = TEX.items[TEX.sel];
+  const big = el('div', { class: 'big' }, el('img', { src: TEX.thumbs[t.i] || '' }));
+  box.append(el('h2', {}, t.name), big,
+    el('dl', {}, el('dt', {}, 'Size'), el('dd', {}, `${t.w} × ${t.h}`), el('dt', {}, 'Format'), el('dd', {}, fmtName(t.fmt)),
+      el('dt', {}, 'Mip levels'), el('dd', {}, t.mips), el('dt', {}, 'Source path'), el('dd', {}, t.full)),
+    el('div', { class: 'row gap', style: 'margin-top:10px' },
+      el('button', { onclick: async () => { const r = await call('tex_export', TEX.path, t.i); if (!r.cancelled) toast('Saved ' + r.saved); } }, 'Export PNG…'),
+      el('button', { class: 'primary', onclick: () => importTex(t.i) }, 'Replace with image…')),
+    el('p', { class: 'hint' }, `A replacement image is resized to ${t.w}×${t.h} if needed, reduced to the texture's ${t.fmt === 'T8' ? '256' : t.fmt === 'T4' ? '16' : 'full'} colours, and its mip levels are rebuilt. The archive keeps its size, so nothing else in the level moves. Transparency is kept.`));
+  const r = await call('tex_image', TEX.path, t.i);
+  big.querySelector('img').src = r.png;
+}
+function fmtName(f) { return { T8: '8-bit paletted (256 colours)', T4: '4-bit paletted (16 colours)', CT32: '32-bit RGBA', CT16: '16-bit RGBA' }[f] || f; }
+async function importTex(i) {
+  const r = await call('tex_import', TEX.path, i);
+  if (r.cancelled) return;
+  const img = $(`#texGrid .tx[data-i="${i}"] img`); if (img) img.src = r.png;
+  TEX.thumbs[i] = r.png; renderTexInfo(); refreshState(); toast('Texture replaced. Build the ISO to try it in game.');
+}
+
+/* ================================================================ boot */
+async function boot() {
+  API = window.pywebview.api;
+  $$('nav a').forEach(a => a.addEventListener('click', () => showPage(a.dataset.page)));
+  $$('[data-browse]').forEach(b => b.addEventListener('click', async () => applyState(await call('browse', b.dataset.browse))));
+  $('#btnRevertAll').addEventListener('click', async () => {
+    if (!confirm('Revert every modded file to the original?')) return;
+    applyState(await call('revert_all')); LV.data && loadLevel(); DMG.data && loadDamage(); TGT.data && loadTargets(); TEX.path && loadTexArchive(TEX.path);
+  });
+  $('#btnOpenWs').addEventListener('click', () => call('open_folder', 'workspace'));
+  $('#btnOpenOut').addEventListener('click', () => call('open_folder', 'out'));
+  $$('#btnBuild,#btnBuild2').forEach(b => b.addEventListener('click', build));
+  $('#btnPlay').addEventListener('click', () => play('modded'));
+  $('#btnPlayMod').addEventListener('click', () => play('modded'));
+  $('#btnPlayOrig').addEventListener('click', () => play('original'));
+  pageInit.levels = initLevels;
+  pageInit.damage = async () => {
+    $('#dmgSave').addEventListener('click', async () => { DMG.data = await call('damage_save', DMG.rows); DMG.rows = DMG.data.rows.map(r => ({ ...r, values: [...r.values] })); renderDamage(); refreshState(); toast('Damage table saved'); });
+    $('#dmgRevert').addEventListener('click', async () => { applyState(await call('revert', 'DATA/DAMAGE.TXT')); loadDamage(); toast('Damage table reverted'); });
+    await loadDamage();
+  };
+  pageInit.targets = async () => {
+    $('#tgtSearch').addEventListener('input', renderTgtList);
+    $('#tgtSave').addEventListener('click', async () => { await call('targets_save', TGT.data.blocks); await loadTargets(); refreshState(); toast('Target types saved'); });
+    $('#tgtRevert').addEventListener('click', async () => { applyState(await call('revert', 'DATA/TARGET.TXT')); loadTargets(); toast('Target types reverted'); });
+    await loadTargets();
+  };
+  pageInit.textures = initTextures;
+  window.addEventListener('beforeunload', e => { if (LV.dirty) { e.preventDefault(); e.returnValue = ''; } });
+  await refreshState();
+  const v = await API.version(); $('#ver').textContent = 'v' + v;
+  const sp = API.start_page ? await API.start_page() : '';
+  if (sp === 'levels3d') { showPage('levels'); setTimeout(() => $('#lvView button[data-v="3d"]').click(), 1500); }
+  else if (sp && document.getElementById('page-' + sp)) setTimeout(() => showPage(sp), 800);
+}
+window.addEventListener('error', e => { try { API && API.log(`${e.message} @ ${e.filename}:${e.lineno}`); } catch (_) {} });
+window.addEventListener('unhandledrejection', e => { try { API && API.log('promise: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason)); } catch (_) {} });
+window.addEventListener('pywebviewready', boot);

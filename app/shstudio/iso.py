@@ -1,0 +1,140 @@
+"""ISO9660 read + patch-build for PS2 discs.
+
+Spy Hunter opens every file by name through the ISO9660 directory
+(sceCdSearchFile, e.g. '\\FR1\\FR1.PCK;1'), so a modded disc can be made by
+copying the original image and, for each changed file:
+  * writing it over its old sectors when it still fits them, or
+  * appending it at the end of the image when it grew,
+then fixing that file's directory record (LBA + size, both byte orders) and
+the volume size in the primary volume descriptor. Nothing else moves.
+The disc also has a UDF bridge; the PS2 (and PCSX2) only read ISO9660.
+"""
+import os
+import shutil
+import struct
+
+SEC = 2048
+
+
+class Entry:
+    __slots__ = ('name', 'lba', 'size', 'isdir', 'path', 'rec_pos')
+
+    def __init__(self, name, lba, size, isdir, path, rec_pos):
+        self.name, self.lba, self.size, self.isdir = name, lba, size, isdir
+        self.path, self.rec_pos = path, rec_pos
+
+    @property
+    def sectors(self):
+        return (self.size + SEC - 1) // SEC
+
+
+class Iso:
+    def __init__(self, path):
+        self.path = path
+        self.f = open(path, 'rb')
+        pvd = self._read(16 * SEC, SEC)
+        if pvd[1:6] != b'CD001':
+            raise ValueError('Not an ISO9660 disc image')
+        root = pvd[156:156 + 34]
+        self.root_lba = struct.unpack_from('<I', root, 2)[0]
+        self.root_size = struct.unpack_from('<I', root, 10)[0]
+        self.volume_blocks = struct.unpack_from('<I', pvd, 80)[0]
+        self.volume_id = pvd[40:72].decode('latin1').strip()
+        self.entries = {e.path.upper(): e for e in self._walk(self.root_lba, self.root_size, '')}
+
+    def close(self):
+        self.f.close()
+
+    def _read(self, pos, n):
+        self.f.seek(pos)
+        return self.f.read(n)
+
+    def _walk(self, lba, size, prefix):
+        data = self._read(lba * SEC, size)
+        i = 0
+        while i < len(data):
+            ln = data[i]
+            if ln == 0:
+                i = (i // SEC + 1) * SEC
+                continue
+            rec = data[i:i + ln]
+            elba = struct.unpack_from('<I', rec, 2)[0]
+            esize = struct.unpack_from('<I', rec, 10)[0]
+            flags, nl = rec[25], rec[32]
+            raw = rec[33:33 + nl]
+            pos = lba * SEC + i
+            i += ln
+            if raw in (b'\x00', b'\x01'):
+                continue
+            name = raw.decode('latin1').split(';')[0]
+            e = Entry(name, elba, esize, bool(flags & 2), prefix + name, pos)
+            yield e
+            if e.isdir:
+                yield from self._walk(elba, esize, e.path + '/')
+
+    def files(self):
+        return [e for e in self.entries.values() if not e.isdir]
+
+    def get(self, path):
+        return self.entries.get(path.replace('\\', '/').upper())
+
+    def read_file(self, path):
+        e = self.get(path)
+        if e is None or e.isdir:
+            raise FileNotFoundError(path)
+        return self._read(e.lba * SEC, e.size)
+
+
+def build(src_iso, out_iso, replacements, progress=None):
+    """Write out_iso = src_iso with files replaced.
+
+    replacements: {iso_path: bytes}. Returns a list of report lines.
+    """
+    if os.path.abspath(src_iso).lower() == os.path.abspath(out_iso).lower():
+        raise ValueError('The output ISO must be a different file from the original')
+    iso = Iso(src_iso)
+    plan = []
+    for path, data in replacements.items():
+        e = iso.get(path)
+        if e is None or e.isdir:
+            iso.close()
+            raise FileNotFoundError(f'{path} is not on the disc')
+        plan.append((e, data))
+    blocks = iso.volume_blocks
+    iso.close()
+
+    if progress:
+        progress('Copying the original disc image...')
+    tmp = out_iso + '.part'
+    shutil.copyfile(src_iso, tmp)
+    report = []
+    with open(tmp, 'r+b') as f:
+        end_lba = os.path.getsize(src_iso) // SEC
+        for e, data in sorted(plan, key=lambda p: p[0].path):
+            need = (len(data) + SEC - 1) // SEC
+            if need <= e.sectors:
+                lba = e.lba
+                where = 'in place'
+            else:
+                lba = end_lba
+                end_lba += need
+                where = f'moved to sector {lba} (grew {e.sectors} -> {need} sectors)'
+            f.seek(lba * SEC)
+            f.write(data)
+            pad = need * SEC - len(data)
+            # clear the rest of the old allocation too, so no stale bytes remain
+            if lba == e.lba and e.sectors > need:
+                pad += (e.sectors - need) * SEC
+            f.write(b'\0' * pad)
+            # directory record: LBA at +2 (LE) +6 (BE), size at +10 (LE) +14 (BE)
+            f.seek(e.rec_pos + 2)
+            f.write(struct.pack('<I', lba) + struct.pack('>I', lba)
+                    + struct.pack('<I', len(data)) + struct.pack('>I', len(data)))
+            report.append(f'{e.path}: {e.size} -> {len(data)} bytes, {where}')
+        if end_lba > blocks:
+            f.seek(16 * SEC + 80)
+            f.write(struct.pack('<I', end_lba) + struct.pack('>I', end_lba))
+            f.seek(end_lba * SEC - 1)
+            f.write(b'\0')
+    os.replace(tmp, out_iso)
+    return report

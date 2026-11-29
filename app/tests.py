@@ -1,0 +1,237 @@
+"""Self-checks run before every build. Needs the Spy Hunter (USA) ISO (path from
+SHS_ISO or the default location). Checks that every file format the Studio
+edits round-trips byte-exact and that a built disc reads back correctly."""
+import os
+import struct
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from shstudio import aitypes, animations, audio, gametext, hitpoints, images, levelscale, pgcode, props, vk, iso as isomod, leveledit, models, objtxt, tables, texture, track, vkstream, water, world  # noqa: E402
+from shstudio.project import DEFAULT_ISO, LEVELS, Project  # noqa: E402
+
+
+def main():
+    path = os.environ.get('SHS_ISO', DEFAULT_ISO)
+    if not os.path.isfile(path):
+        print('tests skipped: ISO not found at', path)
+        return
+    disc = isomod.Iso(path)
+    n = 0
+    for e in disc.files():
+        p = e.path.upper()
+        name = p.split('/')[-1]
+        if p.endswith('.TXT') and ('OBJ' in name):
+            raw = disc.read_file(e.path)
+            assert objtxt.write(objtxt.parse(raw.decode('latin1'))).encode('latin1') == raw, p
+            n += 1
+        elif 'NPC' in name and p.endswith('.TXT'):
+            t = disc.read_file(e.path).decode('latin1')
+            assert tables.write_npc(t, tables.parse_npc(t)) == t, p
+            n += 1
+        elif 'PFX' in name and p.endswith('.TXT'):
+            t = disc.read_file(e.path).decode('latin1')
+            assert tables.write_pfx(t, tables.parse_pfx(t)) == t, p
+            n += 1
+        elif p.endswith('.AI'):
+            assert track.splines(disc.read_file(e.path)), p
+            n += 1
+    t = disc.read_file('DATA/DAMAGE.TXT').decode('latin1')
+    assert tables.write_damage(t, tables.parse_damage(t)['rows']) == t
+    t = disc.read_file('DATA/TARGET.TXT').decode('latin1')
+    assert tables.write_targets(t, tables.parse_targets(t)) == t
+    d = disc.read_file('DATA/MENU.PCK')
+    ts, bad = texture.textures(d)
+    assert len(ts) == 118 and not bad
+    t0 = ts[0]
+    patches = texture.encode(d, t0, texture.to_image(d, t0))
+    assert len(texture.apply_patches(d, patches)) == len(d)
+    # world geometry: every level archive parses, and OBJ export -> import is a no-op
+    nworld = 0
+    for e in disc.files():
+        p = e.path.upper()
+        if p.endswith('.PCK') and not p.endswith('D.PCK') and not p.startswith('DATA/'):
+            wd = disc.read_file(e.path)
+            w = world.parse(wd)
+            assert len(w.meshes) > 1000, p
+            # full vkTrack read/write is byte-exact, and the archive splits/joins exactly
+            le = leveledit.LevelEdit(wd)
+            assert vkstream.join(le.pieces, le.tail_path) == wd, p
+            body = le.pieces[le.ti].body
+            assert le.track.serialize() == body[le.pieces[le.ti].data_off:], p
+            assert len(le.ids) == len(w.meshes), p
+            # every shipped level is already in the game's material/texture order
+            assert leveledit.normalize_archive(wd) is wd, p
+            nworld += 1
+    # edit -> undo gives the original bytes back; collision trees rebuild
+    le = leveledit.LevelEdit(disc.read_file('FR1/FR1.PCK'))
+    orig = le.data
+    import numpy as _np
+    T = _np.eye(4); T[3, :3] = [0, 0, 3]
+    le.transform([0, 5], T)
+    le.add_shape('block', T, (5, 5, 5), -2, [disc.read_file('EN2/EN2.PCK')])
+    assert len(le.ids) == len(world.parse(le.data).meshes)
+    le.do_undo(); le.do_undo()
+    assert le.data == orig
+    # a library model placed early in the level keeps the game's order (else no world is drawn)
+    src = disc.read_file('GE1/GE1D.PCK')
+    T2 = _np.eye(4); T2[3, :3] = le.track.groups[3].bbox()[0]
+    nmat = len(le.track.mat_raw)
+    mats0 = list(le.track.mat_raw)
+    le.place_model(src, '18_wheeler.vk', disc.read_file('GE1/GE1.PCK'), T2)
+    assert leveledit.normalize_archive(le.data) is le.data
+    assert le.track.mat_raw[:nmat] == mats0 and leveledit._walk(le.track.groups) is None
+    # a collision change on an early mesh is moved to the end instead of breaking the order
+    le.set_collision([0], -2)
+    assert le.track.mat_raw[:nmat] == mats0 and leveledit._walk(le.track.groups) is None
+    assert le.last_ids and all(leveledit._flag_surface(le.track.mat_info[le.mesh(i).mat]['flags']) == -2 for i in le.last_ids)
+    le.do_undo()
+    le.do_undo()
+    assert le.data == orig
+    # models, props and water read
+    dd = disc.read_file('FR1/FR1D.PCK')
+    ms = models.models_in(dd)
+    r = models.read_model(dd, ms['aston_wheels.vk'])
+    assert len(r['parts']) == 4
+    assert len(models.read_model(dd, ms['gorge_ext.vk'])['refs']) == 8
+    assert len(water.parse(disc.read_file('FR1/FR1.WTR'))) == 3
+    wd = disc.read_file('FR1/FR1.PCK')
+    w = world.parse(wd)
+    obj, _ = world.to_obj(wd, w)
+    nd, changed, skipped = world.from_obj(wd, w, obj)
+    assert nd == wd and changed == 0 and not skipped
+    moved = world.translate_mesh(wd, w, 0, 1, 2, 3)
+    assert len(moved) == len(wd) and moved != wd
+    # audio: the MPK rebuilds byte-exact, every sound decodes, replacements keep the format
+    mpk = disc.read_file('DATA/AUDIO.MPK')
+    ents = audio.parse(mpk)
+    assert len(ents) == 363 and audio.build(mpk, {}) == mpk
+    nsnd = 0
+    for e in ents:
+        b = mpk[e.off:e.off + e.size]
+        if audio.info(b)['kind'] == 'other':
+            continue
+        pcm, rate = audio.decode(b)
+        assert len(pcm) and rate in (8000, 11025, 22050, 44100, 48000), e.name
+        nsnd += 1
+    assert nsnd == 359
+    for nm in ('sfx/FE_Back.vag', 'mc3/Turns - caution left turn ahead.mc3'):
+        e = next(x for x in ents if x.name == nm)
+        b = mpk[e.off:e.off + e.size]
+        pcm, rate = audio.decode(b)
+        nb = audio.encode_like(b, pcm, rate)
+        assert audio.info(nb)['rate'] == audio.info(b)['rate'] and nb[:4] == b[:4]
+        p2, _ = audio.decode(nb)
+        n2 = min(len(p2), len(pcm))
+        err = ((p2[:n2].astype(float) - pcm[:n2]) ** 2).mean() / max((pcm.astype(float) ** 2).mean(), 1)
+        assert err < 0.01, (nm, err)          # better than 20 dB
+        if nm.endswith('.vag'):               # the game's block flags: 6 first, 3 last sound block, 1 end, 07 trailer
+            blk = nb[0x30:]
+            assert blk[1] == 6 and blk[-16 * 2 + 1] == 1 and blk[-16:] == bytes.fromhex('0007' + '77' * 14)
+    rb = audio.build(mpk, {ents[-1].index: b'x' * 10})
+    assert audio.parse(rb)[-1].size == 10
+    # animations: every vkJointAnimation parses to its exact end
+    nanim = 0
+    for e in disc.files():
+        if e.path.upper().endswith('.PCK'):
+            for p in vkstream.split(disc.read_file(e.path))[0]:
+                if p.cls == 'vkJointAnimation':
+                    a = animations.parse(p.body, p.data_off)
+                    assert a.end == len(p.body) and a.joints, e.path
+                    nanim += 1
+    assert nanim == 463
+    # the spy car's whole tree (car, boat, bike) is read
+    dd = disc.read_file('PG1/PG1D.PCK')
+    r = models.read_model(dd, models.models_in(dd)['interceptor.vk'])
+    names = {n['name'] for n in r['nodes']}
+    assert {'hull', 'bike_jetski', 'rf_carwheel', 'car_boat'} <= names
+    # props: adding then deleting a placement gives the original bytes, in every level's prop lists
+    nprop = 0
+    for code, _ in LEVELS:
+        dd = disc.read_file(f'{code}/{code}D.PCK')
+        for e in props.ext_models(dd):
+            if not e['addable']:
+                continue
+            some = next(n for n in models.models_in(dd) if not n.endswith('_ext.vk'))
+            d2, moff = props.add_ref(dd, e['name'], some, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 1, 2, 3, 1])
+            assert props.read_ref(d2, moff)[0] == some and props.delete_ref(d2, e['name'], moff) == dd, (code, e['name'])
+            nprop += 1
+    assert nprop >= 70
+    pd = disc.read_file('PG1/PG1D.PCK')
+    nd, nt = props.import_model(pd, disc.read_file('PG1/PG1.PCK'), disc.read_file('FR1/FR1D.PCK'), disc.read_file('FR1/FR1.PCK'), 'sign_speed30.vk')
+    assert props.object_paths(nd)['sign_speed30.vk'].endswith('new_provinggrounds/models/sign_speed30.vk')
+    assert 'sign_back.rgb' in vkstream.texture_names(vkstream.split(nt)[0])
+    moved = props.ensure_before(pd, 'sat_comm.vk', 'oval_ext.vk')
+    order = [o.start for o in vk.objects(moved)]
+    ms2 = models.models_in(moved)
+    assert order.index(ms2['sat_comm.vk'].start) < order.index(ms2['oval_ext.vk'].start)
+    # full-screen images: all decode and re-encode byte-exact (rows bottom-up, RLE planes)
+    scr = images.list_screens(disc.read_file)
+    assert len(scr) == 9
+    for it in scr:
+        d = disc.read_file(it['path'])
+        ob = dict(images.find(d))[it['index']]
+        px, _ = images.decode(d, ob)
+        assert px.shape == (448, 640, 4) and images.replace(d, ob, px)[0] == d, it
+    # game text: 14 missions; an edit reaches all 12 copies and keeps the program size
+    elf = disc.read_file('SLUS_200.56')
+    gt = gametext.GameText(elf)
+    assert len(gt.to_json()['missions']) == 14
+    nd = gt.replace('SHOOT ALL TARGETS (9)', 'TEST LINE')
+    assert len(nd) == len(elf) and nd.count(b'TEST LINE\0') == elf.count(b'SHOOT ALL TARGETS (9)\0') == 12
+    # hit points: 69 vehicle types + 3 code constants, write/restore is exact
+    hp = hitpoints.read(elf)
+    assert len(hp['vehicles']) == 69 and [c['value'] for c in hp['constants']] == [5.0, 15.0, 20.0]
+    e2 = hitpoints.write(elf, {36: 99}, {0x1df87c: 50})
+    assert hitpoints.read(e2)['vehicles'][36]['hp'] == 99 and hitpoints.write(e2, {36: 20}, {0x1df87c: 5}) == elf
+    # AI types: a type another level ships is copied in whole (model, pieces, wheels, anim, textures)
+    bt = aitypes.bot_types(elf)
+    assert bt['Road_Lord']['model'] == 'road_lord.vk' and len(bt) == 69
+    pd, pt = disc.read_file('PG1/PG1D.PCK'), disc.read_file('PG1/PG1.PCK')
+    nd, nt, cop = aitypes.import_type(pd, pt, disc.read_file('GE1/GE1D.PCK'), disc.read_file('GE1/GE1.PCK'), 'road_lord.vk')
+    assert aitypes.has_type(nd, 'road_lord.vk') and len(cop) == 5 and len(nt) > len(pt)
+    # the spy car's multi-pass shaders give every part a texture, and stacked transforms read right
+    rr = models.read_model(pd, models.models_in(pd)['interceptor.vk'])
+    assert all(p['tex'] for p in rr['parts'])
+    gm = next(n for n in rr['nodes'] if n['name'] == 'r_gun_main')
+    assert abs(gm['local'][3][0] - 0.03) < 0.01
+    # level scale: AI driving line points and the water grid follow the factor about the pivot
+    ai = disc.read_file('PG1/PG1.AI')
+    piv = [10.0, 20.0, 0.0]
+    a2, nspl = levelscale.scale_ai(ai, 2.0, piv)
+    assert nspl and len(a2) == len(ai)
+    p1, p2 = track.splines(ai)[0][1][1], track.splines(a2)[0][1][1]
+    assert all(abs((p2[k] - piv[k]) - 2 * (p1[k] - piv[k])) < 0.05 for k in range(3))
+    wt = disc.read_file('PG1/PG1.WTR')
+    w2, nw = levelscale.scale_water(wt, 2.0, piv)
+    g1, g2 = water.parse(wt)[0], water.parse(w2)[0]
+    assert nw and g2['W'] == 2 * g1['W'] and g2['H'] == 2 * g1['H']
+    # a dense AI line (1 point per unit) is resampled; no line name is lost
+    ag = disc.read_file('GE1/GE1.AI')
+    ag2, _ = levelscale.scale_ai(ag, 2.0, piv)
+    assert len(ag2) > len(ag) and ag2.count(b'lineSplineNode') == ag.count(b'lineSplineNode')
+    # the level-intro camera keys (distance along their line) follow the scale
+    a1 = levelscale.first_length(ai)
+    assert abs(levelscale.first_length(a2) - 2 * a1) < 0.01 * a1
+    pk = levelscale._key_block(ai, ai.rindex(b'lineSplineNode'), struct.unpack_from('<f', ai, ai.rindex(b'lineSplineNode') + 17)[0])
+    assert pk, 'PG1 camera keys not found'
+    s0, nk = pk
+    last = lambda d: struct.unpack_from('<f', d, s0 + 10 + 8 * (nk - 1) + 4)[0]
+    assert abs(last(a2) - 2 * last(ai)) < 0.01
+    # Proving Grounds positions in the program: x2 then restore is exact
+    for cls, n in (('16ShProvingGrounds', 114), ('17ShProvingGrounds2', 73)):
+        assert len(pgcode.sites(elf, cls)) == n, cls
+        e2, k = pgcode.scale(elf, cls, 2.0, elf)
+        assert k == n and e2 != elf and pgcode.restore(e2, elf, cls) == elf
+    with tempfile.TemporaryDirectory() as tmp:
+        pr = Project(tmp)
+        pr.set('iso', path)
+        for code, _ in LEVELS:
+            assert pr.level_files(code)['objects'], code
+    print(f"tests passed ({n} files round-tripped, {len(ts)} menu textures, {nworld} level geometries, {nsnd} sounds, {nanim} animations)")
+
+
+if __name__ == '__main__':
+    main()

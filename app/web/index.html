@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Spy Hunter Studio</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header id="top">
+  <div class="brand"><span class="logo">◆</span> Spy Hunter Studio <span class="ver" id="ver"></span></div>
+  <div class="topstatus" id="topstatus"></div>
+  <div class="topactions">
+    <button id="btnBuild" class="primary" title="Write the modded ISO with every modded file">Build ISO</button>
+    <button id="btnPlay" title="Open the modded ISO in PCSX2">Play modded</button>
+  </div>
+</header>
+<nav id="nav">
+  <div class="navlabel">Project</div>
+  <a data-page="home" class="active">Home</a>
+  <a data-page="build">Build &amp; Play</a>
+  <div class="navlabel">Edit</div>
+  <a data-page="levels">Levels</a>
+  <a data-page="damage">Weapon Damage</a>
+  <a data-page="hitpoints">Hit Points</a>
+  <a data-page="targets">Target Types</a>
+  <a data-page="textures">Textures</a>
+  <a data-page="text">Mission Text</a>
+  <a data-page="screens">Screens</a>
+  <a data-page="audio">Audio</a>
+  <a data-page="models">Models &amp; Animations</a>
+</nav>
+<main>
+  <!-- ======================================================== HOME -->
+  <section id="page-home" class="page active">
+    <h1>Home</h1>
+    <p class="lead">Edit Spy Hunter (PS2, 2001): place enemies and traffic along each mission, tune weapon damage, change target objects and replace textures. Your changes are kept as modded files in the workspace; <b>Build ISO</b> writes a new disc image and never touches the original.</p>
+    <div class="card">
+      <h2>Files</h2>
+      <div class="setrow"><label>Original ISO</label><input id="setIso" readonly><button data-browse="iso">Browse…</button></div>
+      <div class="setrow"><label>PCSX2 program</label><input id="setPcsx2" readonly><button data-browse="pcsx2">Browse…</button></div>
+      <div class="setrow"><label>Modded ISO (output)</label><input id="setOut" readonly><button data-browse="out_iso">Browse…</button></div>
+      <div id="isoStatus" class="status"></div>
+    </div>
+    <div class="card">
+      <h2>Modded files <span class="count" id="modCount"></span></h2>
+      <p class="dim">Each file here replaces the disc's copy when you build. Revert puts the original back.</p>
+      <div id="modList" class="modlist"></div>
+      <div class="row gap"><button id="btnRevertAll" class="danger">Revert everything</button><button id="btnOpenWs">Open workspace folder</button></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== BUILD -->
+  <section id="page-build" class="page">
+    <h1>Build &amp; Play</h1>
+    <p class="lead">Build copies the original ISO and writes your modded files into the copy. A file that still fits its old space is written in place; a file that grew is moved to the end of the disc and the disc's file table is updated (the game finds files by name, so this is safe).</p>
+    <div class="row gap">
+      <button id="btnBuild2" class="primary">Build ISO</button>
+      <button id="btnPlayMod">Play modded</button>
+      <button id="btnPlayOrig">Play original</button>
+      <button id="btnOpenOut">Open output folder</button>
+    </div>
+    <pre id="buildLog" class="log">No build yet.</pre>
+  </section>
+
+  <!-- ======================================================== LEVELS -->
+  <section id="page-levels" class="page full">
+    <div class="toolbar">
+      <select id="lvSel"></select>
+      <div class="seg" id="lvMode"><button data-mp="0" class="on">Story</button><button data-mp="1">2-Player</button></div>
+      <div class="seg" id="lvView"><button data-v="map" class="on">Map</button><button data-v="3d">3D</button></div>
+      <span class="sep"></span>
+      <div id="kindFilters" class="filters"></div>
+      <span class="grow"></span>
+      <span id="lvDirty" class="dirty"></span>
+      <button id="lvRevert" class="danger" title="Throw away this level's modded files">Revert level</button>
+      <button id="lvSave" class="primary">Save level</button>
+    </div>
+    <div class="lvbody">
+      <div class="mapwrap">
+        <canvas id="map"></canvas>
+        <div id="selInfo" class="selbadge none">Nothing selected</div>
+        <div id="view3d" hidden></div>
+        <div id="v3status" class="v3status" style="display:none"></div>
+        <div class="maphelp" id="help3d" hidden>Left-drag orbit · right-drag pan · wheel zoom · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> fly (<kbd>Q</kbd>/<kbd>E</kbd> down/up, <kbd>Shift</kbd> fast) · double-click flies to a spot · <kbd>G</kbd> move <kbd>R</kbd> rotate <kbd>Shift+S</kbd> scale · <kbd>F</kbd> frame · <kbd>Ctrl+Z</kbd> undo (surfaces) · <kbd>Enter</kbd>/<kbd>Esc</kbd> place/cancel</div>
+        <div class="maphelp" id="help2d">Drag empty space to pan · wheel to zoom · drag a marker to move it · <kbd>Del</kbd> deletes · <kbd>Ctrl+D</kbd> duplicates · <kbd>F</kbd> frames the selection</div>
+        <div class="mapcoords" id="mapCoords"></div>
+      </div>
+      <aside class="side">
+        <div class="tabs" id="sideTabs">
+          <button data-tab="objs" class="on">Objects</button>
+          <button data-tab="npc">Traffic</button>
+          <button data-tab="pfx">Effects</button>
+          <button data-tab="world">World</button>
+          <button data-tab="lib">Library</button>
+        </div>
+        <div class="tab on" id="tab-objs">
+          <div class="row gap tight">
+            <input id="objSearch" placeholder="Filter by kind or type…">
+            <select id="addKind" title="Kind of object to add"></select>
+            <button id="objAdd" title="Add a new object at the centre of the map">Add</button>
+          </div>
+          <div id="objList" class="objlist"></div>
+          <div id="objEdit" class="objedit"></div>
+        </div>
+        <div class="tab" id="tab-npc">
+          <p class="dim small">Random traffic and enemies the level keeps spawning: category, type and how many can be alive at once.</p>
+          <div id="npcTable"></div>
+          <button id="npcAdd">Add row</button>
+        </div>
+        <div class="tab" id="tab-world">
+          <div id="worldInfo"><p class="dim">Switch the view to 3D to load the level.</p></div>
+        </div>
+        <div class="tab" id="tab-lib">
+          <div id="libInfo"></div>
+        </div>
+        <div class="tab" id="tab-pfx">
+          <p class="dim small">How many of each particle effect the level reserves. The order is fixed by the game, so rows can't be added or moved.</p>
+          <div id="pfxTable"></div>
+        </div>
+      </aside>
+    </div>
+  </section>
+
+  <!-- ======================================================== DAMAGE -->
+  <section id="page-damage" class="page full">
+    <div class="toolbar">
+      <b>DATA/DAMAGE.TXT</b><span class="dim">&nbsp;· damage each weapon (column) does to each enemy class (row)</span>
+      <span class="grow"></span>
+      <span id="dmgDirty" class="dirty"></span>
+      <button id="dmgRevert" class="danger">Revert</button>
+      <button id="dmgSave" class="primary">Save</button>
+    </div>
+    <div class="scrollpad">
+      <p class="dim small">Column codes are the game's own. Hover a code for a best-guess meaning. Changed cells are highlighted; the number after each enemy name is only a comment in the file (the game never reads it); the real hit points are on the Hit Points page.</p>
+      <div id="dmgGrid" class="gridwrap"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== HIT POINTS -->
+  <section id="page-hitpoints" class="page full">
+    <div class="toolbar">
+      <b>SLUS_200.56</b><span class="dim">&nbsp;&middot; how much damage every vehicle, boss, target and aircraft takes before it is destroyed</span>
+      <input id="hpSearch" placeholder="Filter&hellip;">
+      <span class="grow"></span>
+      <span id="hpDirty" class="dirty"></span>
+      <button id="hpReset" class="danger">Original hit points</button>
+      <button id="hpSave" class="primary">Save</button>
+    </div>
+    <div class="scrollpad" id="hpBody"></div>
+  </section>
+
+  <!-- ======================================================== TARGETS -->
+  <section id="page-targets" class="page full">
+    <div class="toolbar">
+      <b>DATA/TARGET.TXT</b><span class="dim">&nbsp;· destructible and fixed objects the levels place as Targets</span>
+      <span class="grow"></span>
+      <span id="tgtDirty" class="dirty"></span>
+      <button id="tgtRevert" class="danger">Revert</button>
+      <button id="tgtSave" class="primary">Save</button>
+    </div>
+    <div class="split">
+      <div class="listcol"><input id="tgtSearch" placeholder="Filter…"><div id="tgtList" class="objlist"></div></div>
+      <div class="editcol" id="tgtEdit"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== TEXTURES -->
+  <section id="page-textures" class="page full">
+    <div class="toolbar">
+      <select id="texArc"></select>
+      <input id="texSearch" placeholder="Filter textures…">
+      <span class="grow"></span>
+      <button id="texExportAll">Export all…</button>
+      <button id="texImportFolder" title="Import every PNG whose name matches a texture (as written by Export all)">Import folder…</button>
+      <button id="texRevert" class="danger">Revert archive</button>
+    </div>
+    <div class="split">
+      <div class="texgrid" id="texGrid"></div>
+      <div class="editcol texinfo" id="texInfo"><p class="dim">Pick a texture.</p></div>
+    </div>
+  </section>
+  <!-- ======================================================== TEXT -->
+  <section id="page-text" class="page full">
+    <div class="toolbar">
+      <b>SLUS_200.56</b><span class="dim">&nbsp;&middot; mission titles, briefings, objectives and other text inside the game program</span>
+      <input id="txSearch" placeholder="Search all game text (tips, locations, weapons&hellip;)" style="width:320px">
+      <label class="chk"><input type="checkbox" id="txEnOnly" checked> English only</label>
+      <span class="grow"></span>
+      <span id="txDirty" class="dirty"></span>
+      <button id="txRevert" class="danger">Revert text</button>
+      <button id="txSave" class="primary">Save</button>
+    </div>
+    <div class="split">
+      <div class="listcol"><div class="lhead">Missions</div><div id="txList" class="objlist"></div></div>
+      <div class="editcol" id="txEdit"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== SCREENS -->
+  <section id="page-screens" class="page full">
+    <div class="toolbar"><b>Full-screen pictures</b><span class="dim">&nbsp;· loading screens, menu loading, title and legal screens</span></div>
+    <div class="split">
+      <div class="scgrid" id="scGrid"></div>
+      <div class="editcol" id="scInfo"><p class="dim">Pick a screen.</p></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== AUDIO -->
+  <section id="page-audio" class="page full">
+    <div class="toolbar">
+      <b>DATA/AUDIO.MPK</b>
+      <span id="auSections" class="seg">
+        <button data-sec="All" class="on">All</button><button data-sec="Music">Music</button><button data-sec="Voice">Voice</button><button data-sec="Sound effects">Sound effects</button>
+      </span>
+      <input id="auSearch" placeholder="Filter sounds…">
+      <span class="dim" id="auCount"></span>
+      <span class="grow"></span>
+      <button id="auExportAll" title="Write every sound as WAV into folders by section and group">Export all…</button>
+    </div>
+    <div class="split">
+      <div class="listcol wide"><div id="auList" class="objlist"></div></div>
+      <div class="editcol" id="auInfo"><p class="dim">Pick a sound.</p></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== MODELS -->
+  <section id="page-models" class="page full">
+    <div class="toolbar">
+      <select id="mdlSrc"></select>
+      <input id="mdlSearch" placeholder="Filter models…">
+      <label class="chk"><input type="checkbox" id="mdlOnlyAnim"> Only animated</label>
+      <span class="dim" id="mdlCount"></span>
+      <span class="grow"></span>
+      <label class="chk" id="mdlModeRow" style="display:none">Show <select id="mdlMode"><option value="auto">Mode of the animation</option><option value="car">Car &amp; boat</option><option value="bike">Bike &amp; jetski</option><option value="all">All parts</option></select></label>
+      <label class="chk" id="mdlWheelsRow"><input type="checkbox" id="mdlWheels" checked> Wheels</label>
+      <button id="mdlRest" title="Stop the animation and show the base pose">Base pose</button>
+      <button id="mdlFrame" title="Fit the model in view">Frame</button>
+    </div>
+    <div class="split">
+      <div class="listcol">
+        <div class="lhead">Models</div>
+        <div id="mdlList" class="objlist half"></div>
+        <div class="lhead">Animations for this model</div>
+        <div id="mdlAnims" class="objlist half"></div>
+      </div>
+      <div class="mdlmain">
+        <div id="mdlView" class="mdlview"><div id="mdlStatus" class="v3status" style="display:none"></div></div>
+        <div class="animbar">
+          <button id="mdlPlay" class="primary">▶ Play</button>
+          <button id="mdlRestart" title="Back to the first frame">⏮</button>
+          <input type="range" id="mdlSlider" min="0" max="1000" value="0">
+          <span id="mdlTime" class="dim small mono"></span>
+          <select id="mdlSpeed" title="Speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option></select>
+          <label class="chk"><input type="checkbox" id="mdlLoop" checked> Loop</label>
+          <span id="mdlAnimName" class="dim small"></span>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+<script type="importmap">{"imports":{"three":"./three.module.js"}}</script>
+<script src="app.js"></script>
+<script src="audio.js"></script>
+<script src="screens.js"></script>
+<script src="text.js"></script>
+<script src="hitpoints.js"></script>
+<script type="module" src="view3d.js"></script>
+<script type="module" src="models3d.js"></script>
+</body>
+</html>
