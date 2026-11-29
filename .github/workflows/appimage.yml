@@ -1,24 +1,27 @@
 name: Linux AppImage
 
-# Builds the AppImage on Linux, starts it once on a virtual display to check the page
-# boots and talks to Python, and attaches it to the release (next to the Windows zip).
+# Builds the AppImage on Linux (Ubuntu 22.04, so it also runs on older systems), starts
+# it once on Ubuntu and once on Arch Linux (current Mesa / libstdc++ / fontconfig, like
+# CachyOS), and only then attaches it to the release, next to the Windows zip.
 on:
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Release tag to attach the AppImage to (e.g. v1.3.2)
-        required: true
+        description: Release tag to attach the AppImage to (e.g. v1.3.3); empty = build and test only
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
+env:
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
 jobs:
-  appimage:
+  build:
     runs-on: ubuntu-22.04
-    env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,7 +32,7 @@ jobs:
         with:
           python-version: '3.14'
 
-      - name: System libraries (Qt WebEngine at run time, FUSE, virtual display)
+      - name: System libraries (build, and Qt WebEngine at run time on a virtual display)
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential libfuse2 xvfb xauth dbus-x11 \
@@ -46,15 +49,40 @@ jobs:
       - name: Build the AppImage
         run: PYTHON=python bash scripts/build_appimage.sh
 
-      - name: Start it once (must boot and reach the Python side)
-        run: |
-          APP=$(ls Spy-Hunter-Studio-*-x86_64.AppImage)
-          chmod +x "$APP"
-          SHS_SMOKE=1 QTWEBENGINE_CHROMIUM_FLAGS="--no-sandbox --disable-gpu" \
-            timeout 180 xvfb-run -a -s "-screen 0 1600x1000x24" "./$APP" --appimage-extract-and-run 2>&1 | tee smoke.log
-          grep -q "SMOKE OK" smoke.log
+      - name: Start it on Ubuntu
+        run: bash scripts/smoke_appimage.sh Spy-Hunter-Studio-*-x86_64.AppImage
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: appimage
+          path: Spy-Hunter-Studio-*-x86_64.AppImage
+          retention-days: 7
+
+  arch:
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.sha }}
+      - name: Arch packages (display, Mesa, fonts, Qt WebEngine host libraries)
+        run: bash scripts/arch_test_deps.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
+      - name: Start it on Arch Linux
+        run: bash scripts/smoke_appimage.sh Spy-Hunter-Studio-*-x86_64.AppImage
+
+  publish:
+    needs: [build, arch]
+    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: appimage
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" Spy-Hunter-Studio-*-x86_64.AppImage --clobber
+        run: gh release upload "$TAG" Spy-Hunter-Studio-*-x86_64.AppImage --clobber -R "${{ github.repository }}"

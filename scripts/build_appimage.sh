@@ -34,6 +34,22 @@ APPDIR="$ROOT/build/AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib"
 cp -r "build/dist/Spy Hunter Studio" "$APPDIR/usr/lib/spy-hunter-studio"
+
+# Libraries that must come from the user's system, not from the build machine
+# (as the AppImage project's excludelist): the C++ runtime and the graphics, display and
+# font stacks. Bundled old copies break newer distros - e.g. Mesa's drivers on Arch /
+# CachyOS need a newer libstdc++ ("GLIBCXX_3.4.32 not found"), and then Qt gets no
+# OpenGL/EGL and the window never appears. Qt's own libraries (under PyQt6/) stay.
+INT="$APPDIR/usr/lib/spy-hunter-studio/_internal"
+for pat in 'libstdc++.so*' 'libgcc_s.so*' \
+           'libGL.so*' 'libGLX*.so*' 'libGLdispatch.so*' 'libOpenGL.so*' 'libEGL*.so*' 'libGLES*.so*' \
+           'libgbm.so*' 'libdrm*.so*' 'libwayland-*.so*' 'libvulkan.so*' \
+           'libX11*.so*' 'libxcb*.so*' 'libXau.so*' 'libXdmcp.so*' 'libxkbcommon*.so*' \
+           'libfontconfig.so*' 'libfreetype.so*' 'libexpat.so*' \
+           'libasound.so*' 'libdbus-1.so*' 'libnss3.so*' 'libnssutil3.so*' 'libsmime3.so*' 'libnspr4.so*' \
+           'libplc4.so*' 'libplds4.so*'; do
+  find "$INT" -maxdepth 1 -name "$pat" -print -delete
+done
 cp app/icon.png "$APPDIR/spy-hunter-studio.png"
 cp app/icon.png "$APPDIR/.DirIcon"
 cat > "$APPDIR/spy-hunter-studio.desktop" <<'EOF'
@@ -51,6 +67,13 @@ cat > "$APPDIR/AppRun" <<'EOF'
 # Qt WebEngine's sandbox needs a setuid helper an AppImage cannot carry
 HERE="$(dirname "$(readlink -f "$0")")"
 export QTWEBENGINE_DISABLE_SANDBOX=1
+# Wayland when it works, else X11 (XWayland)
+export QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-wayland;xcb}"
+# SHS_SOFTWARE=1: draw without the GPU (for machines whose graphics driver will not load)
+if [ -n "${SHS_SOFTWARE:-}" ]; then
+  export QTWEBENGINE_CHROMIUM_FLAGS="${QTWEBENGINE_CHROMIUM_FLAGS:-} --disable-gpu"
+  export QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1
+fi
 exec "$HERE/usr/lib/spy-hunter-studio/Spy Hunter Studio" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
