@@ -6,7 +6,13 @@ The Studio only reads your original ISO. Your edits are kept as separate modded 
 
 ## Download
 
-Get `Spy-Hunter-Studio-1.3.1.zip` from [Releases](../../releases), unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit). On Linux or macOS, run it from source (see below). On first start, point it at your Spy Hunter (USA) ISO in Build & Play. No game files are included.
+From [Releases](../../releases):
+
+- **Windows**: `Spy-Hunter-Studio-<version>.zip`. Unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit).
+- **Linux**: `Spy-Hunter-Studio-<version>-x86_64.AppImage`. Make it executable (`chmod +x Spy-Hunter-Studio-*.AppImage`, or tick *Allow executing* in its file properties) and run it; nothing else to install. Your mods are kept in `~/.local/share/Spy Hunter Studio/workspace`.
+- macOS: run it from source (see below).
+
+On first start, point it at your Spy Hunter (USA) ISO on the Home page. No game files are included.
 
 ## What it does
 
@@ -45,7 +51,9 @@ cd app
 
 The audio decoder `app\native\shaudio.dll` is included; `app\native\build.bat` rebuilds it with the Visual Studio 2022 Build Tools. It uses tables from [vgmstream](https://github.com/vgmstream/vgmstream) (license in `app\native\VGMSTREAM-COPYING.txt`).
 
-### Linux and macOS
+### Linux and macOS (from source)
+
+The Linux AppImage needs none of this; it is built by `scripts/build_appimage.sh` (GitHub Actions runs it for every release).
 
 ```
 python3 -m venv .venv
