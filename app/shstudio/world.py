@@ -186,7 +186,7 @@ def to_obj(d, w, mtl_name='level.mtl', tex_names=None):
         out.append(f'o mesh_{i}\nusemtl mat_{me.mat}\n')
         out.append(''.join(f'v {p[0]:.5f} {p[2]:.5f} {-p[1]:.5f} {c[0]/128:.4f} {c[1]/128:.4f} {c[2]/128:.4f}\n'
                            for p, c in zip(v['p'], v['c'])))
-        out.append(''.join(f'vt {t[0]:.5f} {1 - t[1]:.5f}\n' for t in v['uv']))
+        out.append(''.join(f'vt {t[0]:.5f} {t[1]:.5f}\n' for t in v['uv']))
         idx = strip_indices(me.lens, vbase)
         out.append(''.join(f'f {a}/{a} {b}/{b} {c}/{c}\n' for a, b, c in zip(idx[0::3], idx[1::3], idx[2::3])))
         vbase += me.nv

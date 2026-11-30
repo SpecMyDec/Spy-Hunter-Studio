@@ -279,3 +279,178 @@ def npc_restore(elf, orig, code):
     for o, n in ((st['branch'], 4), (st['block'], 14 * 4), (st['str'], 20)):
         b[o:o + n] = orig[o:o + n]
     return bytes(b)
+
+
+# ---------------------------------------------------------------- drop-point check
+# initEntities probes a grid and placeBarrels lays barrel lines, each point dropped onto
+# the road with a ray from height 2 down 4 units (x the level's scale). A point with no
+# collision in that span makes the game print "no hit in pg targets" and quit to the PS2
+# menu - e.g. after road geometry under it was moved away.
+def _const(elf, lui, ori):
+    hi = struct.unpack_from('<I', elf, lui)[0] & 0xFFFF
+    lo = struct.unpack_from('<I', elf, ori)[0] & 0xFFFF if ori else 0
+    return _f(hi << 16 | lo)
+
+
+def drop_points(elf, code):
+    """[(kind, x, y)] the level's code drops onto the road, plus the ray (top z, length).
+    Values come from the program as it is now (so a resized level gives resized points)."""
+    import math
+    cls = LEVEL_CLASS[code]
+    funcs, text = _symbols(elf)
+    by_addr = {v[0]: n for n, v in funcs.items()}
+    va, size = funcs[f'initEntities__{cls}']
+    cs, W, _ = _consts(elf, text, va, size)
+    vals = [(i, reg, _const(elf, lui, ori)) for i, lui, ori, reg, _v in cs]
+    pts = []
+    # barrel lines: the four arguments of each placeBarrels call, grouped by that call
+    calls = {}
+    for i, reg, v in vals:
+        j = next((k for k in range(i, len(W)) if W[k] >> 26 == 3), None)
+        if j is None or not by_addr.get((W[j] & 0x3FFFFFF) << 2, '').startswith('placeBarrels__'):
+            continue
+        if reg in (12, 13, 14, 15):
+            calls.setdefault(j, {})[reg] = v
+    for j in sorted(calls):
+        a = calls[j]
+        if len(a) == 4:
+            x1, y1, x2, y2 = a[12], a[13], a[14], a[15]
+            n = max(1, int(math.hypot(x2 - x1, y2 - y1) / 3))
+            pts += [('barrel', x1 + (x2 - x1) * k / n, y1 + (y2 - y1) * k / n) for k in range(n + 1)]
+    # the probe grid (start, column step, row step: the constants the rules in sites() pick)
+    orig = sites(elf, cls)
+    by_off = {lui: (lui, ori) for lui, ori, _v in orig}
+    grid = {}
+    for i, lui, ori, reg, v0 in cs:
+        if lui in by_off and reg in (20, 21, 0):
+            grid.setdefault(reg, []).append(_const(elf, lui, ori))
+    z0, length = 2.0, 4.0
+    for i, lui, ori, reg, v0 in cs:
+        call = _next_call(W, i, by_addr, 9)
+        if call.startswith('setXYZ__') and reg == 14:
+            z0 = _const(elf, lui, ori)
+        elif call.startswith('addRay__') and _const(elf, lui, ori) > 0:
+            length = _const(elf, lui, ori)
+    try:
+        y0, x0 = grid[21][0], grid[20][0]
+        steps = [abs(v) for v in grid.get(0, [])]
+        cstep, rstep = sorted(steps)[:2] if len(steps) >= 2 else (1.465 * z0 / 2, 42.8 * z0 / 2)
+        for r in range(10):
+            for c in range(13):
+                pts.append(('target', x0 - cstep * c, y0 - rstep * r))
+    except (KeyError, IndexError):
+        pass
+    return pts, z0, length
+
+
+def check_drops(level_pck, elf, code):
+    """{'total', 'hit', 'missed': [(kind, x, y)]} for a level archive's collision."""
+    import numpy as np
+    from . import trackfile as TF, vkstream
+    pts, z0, length = drop_points(elf, code)
+    pcs, _ = vkstream.split(level_pck)
+    p = next(p for p in pcs if p.cls == 'vkTrack')
+    t = TF.Track.parse(p.body[p.data_off:])
+    tris = []
+    for g in t.groups:
+        for m in g.meshes:
+            if not m.collide:
+                continue
+            P = m.v['p'].astype(np.float64)
+            k = 0
+            for ln in m.lens:
+                for j in range(ln - 2):
+                    tris.append(P[k + j:k + j + 3])
+                k += ln
+    T = np.array(tris) if tris else np.zeros((0, 3, 3))
+    a, b, c = T[:, 0], T[:, 1], T[:, 2]
+    lo, hi = T[:, :, :2].min(1), T[:, :, :2].max(1)
+    missed = []
+    for kind, x, y in pts:
+        sel = np.where((lo[:, 0] <= x) & (hi[:, 0] >= x) & (lo[:, 1] <= y) & (hi[:, 1] >= y))[0]
+        ok = False
+        for s in sel:
+            v0, v1 = c[s, :2] - a[s, :2], b[s, :2] - a[s, :2]
+            v2 = np.array([x, y]) - a[s, :2]
+            den = v0[0] * v1[1] - v1[0] * v0[1]
+            if abs(den) < 1e-12:
+                continue
+            u = (v2[0] * v1[1] - v1[0] * v2[1]) / den
+            v = (v0[0] * v2[1] - v2[0] * v0[1]) / den
+            if u >= -1e-6 and v >= -1e-6 and u + v <= 1 + 1e-6:
+                z = a[s, 2] + u * (c[s, 2] - a[s, 2]) + v * (b[s, 2] - a[s, 2])
+                if z0 - length <= z <= z0:
+                    ok = True
+                    break
+        if not ok:
+            missed.append((kind, x, y))
+    return {'total': len(pts), 'hit': len(pts) - len(missed), 'missed': missed}
+
+
+# ---------------------------------------------------------------- skip instead of quit
+# When a drop ray finds no road the code prints "no hit in pg targets" and calls exit().
+# nohit_patch turns each of those exit() calls into a jump to "next item" of its loop,
+# so a target / barrel with no road under it is just left out and the level still loads
+# (moved road geometry no longer sends the game to the PS2 menu). Where every drop hits,
+# nothing changes.
+def _nohit_sites(elf, code):
+    """[(file offset of 'jal exit', branch target va, its va)] for both functions."""
+    cls = LEVEL_CLASS[code]
+    funcs, text = _symbols(elf)
+    exit_va = funcs['exit'][0]
+    jal_exit = 0x0C000000 | (exit_va >> 2)
+    out = []
+    for name in (f'initEntities__{cls}', next(n for n in funcs if n.startswith(f'placeBarrels__{cls}'))):
+        va, size = funcs[name]
+        o0 = _v2o(text, va)
+        W = list(struct.unpack_from(f'<{size // 4}I', elf, o0))
+        orig_w = W
+        for k, w in enumerate(orig_w):
+            if w != jal_exit and not (w >> 26 == 4 and k > 0 and orig_w[k - 1] == 0):
+                pass
+            if w != jal_exit:
+                continue
+            cont = None
+            for j in range(k + 1, len(W)):
+                x = W[j]
+                # add.s / sub.s $f20, $f20, $f0 (the loop's step) right after a branch
+                if x >> 26 == 0x11 and (x >> 21) & 31 == 16 and x & 0x3F in (0, 1) \
+                        and (x >> 6) & 31 == 20 and (x >> 11) & 31 == 20 and (x >> 16) & 31 == 0:
+                    if j >= 1 and W[j - 1] >> 26 == 0x11 and W[j - 1] & 0x3F == 2:       # mul.s f0 first
+                        cont = j - 1
+                    elif j >= 6 and W[j - 6] & 0xFFFF0000 == LUI_AT:                    # lui/ori/mtc1 ... bnez; sub.s
+                        cont = j - 6
+                    break
+            if cont is not None:
+                out.append((o0 + 4 * k, va + 4 * cont, va + 4 * k))
+    return out
+
+
+def nohit_patched(elf, code):
+    """True when neither function calls exit() any more (the shipped program has one call
+    in each)."""
+    cls = LEVEL_CLASS[code]
+    funcs, text = _symbols(elf)
+    jal_exit = 0x0C000000 | (funcs['exit'][0] >> 2)
+    for name in (f'initEntities__{cls}', next(n for n in funcs if n.startswith(f'placeBarrels__{cls}'))):
+        va, size = funcs[name]
+        W = struct.unpack_from(f'<{size // 4}I', elf, _v2o(text, va))
+        if jal_exit in W:
+            return False
+    return True
+
+
+def nohit_patch(elf, code):
+    b = bytearray(elf)
+    n = 0
+    for off, target, va in _nohit_sites(elf, code):
+        struct.pack_into('<I', b, off, 0x10000000 | (((target - (va + 4)) >> 2) & 0xFFFF))   # b <next item>
+        n += 1
+    return bytes(b), n
+
+
+def nohit_restore(elf, orig, code):
+    b = bytearray(elf)
+    for off, _t, _v in _nohit_sites(orig, code):
+        b[off:off + 4] = orig[off:off + 4]
+    return bytes(b)

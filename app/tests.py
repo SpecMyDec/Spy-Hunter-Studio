@@ -6,6 +6,8 @@ import struct
 import sys
 import tempfile
 
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
@@ -199,6 +201,22 @@ def main():
     for code in pgcode.LEVEL_CLASS:
         ep = pgcode.npc_patch(elf, code)
         assert pgcode.npc_patched(ep, pgcode.LEVEL_CLASS[code]) and pgcode.npc_restore(ep, elf, code) == elf
+        # skip a target/barrel with no road under it instead of quitting, and back
+        en, k = pgcode.nohit_patch(elf, code)
+        assert k == 2 and pgcode.nohit_patched(en, code) and not pgcode.nohit_patched(elf, code)
+        assert pgcode.nohit_restore(en, elf, code) == elf
+        # every drop point of the shipped level has road under it
+        r = pgcode.check_drops(disc.read_file(f'{code}/{code}.PCK'), elf, code)
+        assert r['total'] > 200 and not r['missed'], (code, r['missed'][:3])
+    # ... and moving the road from under one is caught
+    e_ = leveledit.LevelEdit(pt)
+    _, x_, y_ = pgcode.drop_points(elf, 'PG1')[0][0]
+    under = [i for i in range(len(e_.ids)) if e_.mesh(i).collide
+             and e_.mesh(i).v['p'][:, 0].min() <= x_ <= e_.mesh(i).v['p'][:, 0].max()
+             and e_.mesh(i).v['p'][:, 1].min() <= y_ <= e_.mesh(i).v['p'][:, 1].max()]
+    mv = np.eye(4)
+    mv[3, 0] = 40
+    assert pgcode.check_drops(e_.transform(under, mv), elf, 'PG1')['missed']
     # the spy car's multi-pass shaders give every part a texture, and stacked transforms read right
     rr = models.read_model(pd, models.models_in(pd)['interceptor.vk'])
     assert all(p['tex'] for p in rr['parts'])
@@ -260,6 +278,72 @@ def main():
         gj = _json.loads(glb[20:20 + jl])
         assert magic == 0x46546C67 and ver == 2 and total == len(glb)
         assert na == len(m['anims']) == len(gj['animations']) and len(gj['images']) >= 2
+        # new level from an .obj: a small textured model replaces PG1, every face collides,
+        # the start lands on it, water/props/enemies are cleared
+        from shstudio import leveledit as _le
+        from PIL import Image as _Im
+        od = os.path.join(tmp, 'objsrc')
+        os.makedirs(od)
+        _Im.new('RGB', (64, 64), (90, 90, 90)).save(os.path.join(od, 'road.png'))
+        with open(os.path.join(od, 'm.mtl'), 'w') as f:
+            f.write('newmtl Road|map_Kd road.png|newmtl Grass_nocol|Kd 0 1 0|'.replace('|', chr(10)))
+        with open(os.path.join(od, 'm.obj'), 'w') as f:
+            f.write(('mtllib m.mtl|v -50 0 50|v 50 0 50|v 50 0 -50|v -50 0 -50|v -50 5 50|v 50 5 50|'
+                     'vt 0 0|vt 1 0|vt 1 1|vt 0 1|usemtl Road|f 1/1 2/2 3/3 4/4|usemtl Grass_nocol|f 1 2 6 5|')
+                    .replace('|', chr(10)))
+        r = api.build_level_obj('PG1', False, os.path.join(od, 'm.obj'), {})
+        assert r.get('ok'), r
+        rp = r['report']
+        assert rp['triangles'] == 4 and rp['textures'] == 1 and not rp['missing_textures'], rp
+        e = _le.LevelEdit(api._p.read('PG1/PG1.PCK'))
+        assert all(m.collide for g in e.track.groups for m in g.meshes)   # every group keeps a tree
+        surfs = {_le._flag_surface(e.track.mat_info[m.mat]['flags']) for g in e.track.groups for m in g.meshes}
+        assert -1 in surfs and len(surfs) > 1        # the *nocol* material is drive-through
+        sx, sy, sz = rp['start']
+        assert -50 <= sx <= 50 and -50 <= sy <= 50 and 0.5 < sz < 2, rp['start']
+        st = next(b for b in api.level_load('PG1', False)['blocks'] if b['kind'] == 'StartPos')
+        assert abs(float(dict(st['fields'])['XYZ'].split()[0]) - sx) < 0.01
+        assert not any(w['mask'].any() for w in water.parse(api._p.read('PG1/PG1.PCK')))
+        assert pgcode.nohit_patched(api._p.read('SLUS_200.56'), 'PG1')
+        assert aitypes.NOT_ON_DISC <= aitypes.blocked('PG1')
+        # auto slopes: a 1-unit step between two floors gets one, a 5-unit cliff does not
+        from shstudio import objlevel as _ol
+
+        def _steps(h):
+            Pp = np.array([[-10, -10, 0], [10, -10, 0], [10, 0, 0], [-10, 0, 0],      # low floor
+                           [-10, 0, h], [10, 0, h], [10, 10, h], [-10, 10, h],        # high floor
+                           [-10, 0, 0], [10, 0, 0], [10, 0, h], [-10, 0, h]], float)  # riser
+            tt = [(0, 1, 2), (0, 2, 3), (4, 5, 6), (4, 6, 7), (8, 9, 10), (8, 10, 11)]
+            return _ol.step_ramps(Pp, tt, 1.5)
+        q = _steps(1.0)
+        assert q and all(abs(r[0, 2] - 1.02) < 1e-6 and abs(r[3, 2]) < 1e-6 for r in q), q
+        assert all(r[3, 1] < -2.9 for r in q)          # runs 3 units out over the low floor
+        assert _steps(5.0) == []
+        # the .blend named in a Blender .mtl, found beside the .obj
+        open(os.path.join(od, 'scene.blend'), 'wb').close()
+        assert _ol.blend_of(os.path.join(od, 'm.obj'), "# Blender 4.5 MTL File: 'scene.blend'\n") == os.path.join(od, 'scene.blend')
+        # texture budget: many big pictures are shrunk so the new textures fit
+        _imgs = {f't{k}.png': _Im.new('RGBA', (512, 512), (k, 90, 90, 255)) for k in range(40)}
+        _obj = ['v 0 0 0', 'v 10 0 0', 'v 10 10 0']
+        _mtl = []
+        for k in range(40):
+            _obj += [f'usemtl M{k}', 'f 1 2 3']
+            _mtl += [f'newmtl M{k}', f'map_Kd t{k}.png']
+        _nd, _rp = _ol.build(api._p.read('PG1/PG1.PCK', original=True), chr(10).join(_obj), chr(10).join(_mtl),
+                             _imgs, up='z', tex_budget=1024 * 1024)
+        assert _rp['textures'] == 40 and _rp['texture_kb'] <= 1024 and _rp['textures_reduced'] > 0, _rp
+        # debug mod: patches and restores exactly, leaves the Proving Grounds patches alone,
+        # and goes into a build only when the setting is on
+        from shstudio import debugmod
+        _orig = api._p.read('SLUS_200.56', original=True)
+        _d = debugmod.patch(_orig)
+        assert debugmod.is_patched(_d) and not debugmod.is_patched(_orig) and len(_d) == len(_orig)
+        assert debugmod.restore(_d, _orig) == _orig and debugmod.patch(_d) == _d
+        _pg = pgcode.nohit_patch(_orig, 'PG1')[0]
+        _both = debugmod.patch(_pg)
+        assert pgcode.nohit_patched(_both, 'PG1') and debugmod.is_patched(_both)
+        _blob, _fr, _nc = debugmod.build_code()
+        assert len(_blob) == debugmod.CAVE_SIZE and debugmod.CAVE <= _fr < _nc < debugmod.DATA
     print(f"tests passed ({n} files round-tripped, {len(ts)} menu textures, {nworld} level geometries, {nsnd} sounds, {nanim} animations)")
 
 

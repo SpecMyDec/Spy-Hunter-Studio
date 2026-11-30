@@ -347,7 +347,7 @@ class LevelEdit:
                 made[m.mat] = self.track.add_material(bytes(raw), info)
             m.mat = made[m.mat]
             m.tag = True
-            m.collide = surface != -1
+            m.collide = True        # -1 = drive through by the surface word; the triangles stay in the tree
             self.track.mark(gi)
         return self._commit()
 
@@ -405,7 +405,7 @@ class LevelEdit:
             mat = self._material_for_texture('invisible_walls.rgba', surface, src)
         else:
             mat = int(material)
-        self._add_mesh(TF.Mesh(mat, lens, v, collide=surface != -1))
+        self._add_mesh(TF.Mesh(mat, lens, v, collide=True))
         return self._commit()
 
     def paste(self, src_data, src_ids, M=None):

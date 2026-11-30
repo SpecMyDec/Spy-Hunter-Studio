@@ -4,6 +4,7 @@ import base64
 import functools
 import io
 import os
+import re
 import subprocess
 import threading
 import traceback
@@ -82,6 +83,12 @@ class Api(MediaMixin):
         return self.state()
 
     @safe
+    def set_debug_mod(self, on):
+        """The d-pad debug mod (debugmod.py) in the next built disc, or not."""
+        self._p.set('debug_mod', bool(on))
+        return self.state()
+
+    @safe
     def browse(self, key):
         import webview
         if key == 'out_iso':
@@ -126,7 +133,8 @@ class Api(MediaMixin):
             # in the vehicle when the level does not have it)
             try:
                 from . import aitypes
-                seen.setdefault('AI', set()).update(aitypes.bot_types(self._p.read('SLUS_200.56')).keys())
+                seen.setdefault('AI', set()).update(t for t in aitypes.bot_types(self._p.read('SLUS_200.56'))
+                                                   if t not in aitypes.NOT_ON_DISC)
             except Exception:      # noqa: BLE001
                 pass
             self._types_cache = {k: sorted(v) for k, v in seen.items()}
@@ -184,10 +192,23 @@ class Api(MediaMixin):
                 changed.append(files['pfx'])
         types = {b.get('Type') for b in newb if b.kind == 'AI' and b.get('Type')}
         types |= {r.get('type') for r in (npc or []) if r.get('type')}
-        imported = self._ensure_ai_types(code, mp, types)
+        from . import aitypes
+        imported = self._ensure_ai_types(code, mp, types - aitypes.blocked(code))
         npc_added = self._ensure_npc_rows(code, mp, newb)
-        return {'ok': True, 'changed': changed, 'imported': imported, 'npc_added': npc_added,
-                'modded': self._p.modded_files()}
+        res = {'ok': True, 'changed': changed, 'imported': imported, 'npc_added': npc_added,
+               'modded': self._p.modded_files()}
+        cut = sorted(types & aitypes.NOT_ON_DISC)
+        if cut:
+            res['warning'] = (f'{", ".join(cut)}: the game has no model for '
+                              f'{"this vehicle" if len(cut) == 1 else "these vehicles"} (it was cut before release), '
+                              'so it cannot appear in any level. It was left out of the traffic list, so the level still loads; '
+                              'pick another type.')
+        home = sorted(t for t in types & aitypes.blocked(code) if t in aitypes.HOME_ONLY)
+        if home:
+            w = (f'{", ".join(home)} only works in its own level ({", ".join(sorted({aitypes.HOME_ONLY[t] for t in home}))}): '
+                 'its model crashes the game in any other level. It was left out of the traffic list, so the level still loads.')
+            res['warning'] = (res['warning'] + ' ' + w) if res.get('warning') else w
+        return res
 
     def _ensure_npc_rows(self, code, mp, blocks):
         """A placed AI vehicle only appears when the level's traffic list (NPC.TXT) gives
@@ -199,7 +220,8 @@ class Api(MediaMixin):
         patched to read it (pgcode.npc_patch). Types the shipped level already places are
         left as they were. -> [[type, pool]]"""
         from collections import Counter
-        special = {'Weapons_Van', 'Weapons_Boat'}          # built by the level, own trigger
+        from . import aitypes
+        special = {'Weapons_Van', 'Weapons_Boat'} | aitypes.blocked(code)   # own trigger / no model / home level only
         placed = Counter(b.get('Type') for b in blocks
                          if b.kind == 'AI' and b.get('Type') and b.get('Type') not in special)
         files = self._p.level_files(code, mp)
@@ -261,20 +283,26 @@ class Api(MediaMixin):
         except Exception:      # noqa: BLE001
             pass
         shipped_d = self._p.read(dpath, original=True)
+        # an enemy that drops barrels / mines / bombs needs those models too
+        extra = [m for m in aitypes.weapon_models(self._p.read('SLUS_200.56')) if 'laser' not in m.lower()]
         for t in sorted(set(types) - orig):
             rec = bt.get(t)
             if not rec or aitypes.has_type(shipped_d, rec['model']):
                 continue        # the level ships this vehicle
             # copied in (now or by an earlier save): import_type adds only what is missing,
             # e.g. a dependency an older version did not copy
-            for src, _name in LEVELS:
+            # story archives first, then the 2-player ones (the flatbed truck is only in MPGE1D)
+            sources = [(f'{c}/{c}D.PCK', f'{c}/{c}.PCK', c) for c, _n in LEVELS] + \
+                      [(f'{c}/MP{c}D.PCK', f'{c}/MP{c}.PCK', c + ' 2-player') for c, _n in LEVELS]
+            for sdp, stp, src in sources:
                 try:
-                    sd = self._p.read(f'{src}/{src}D.PCK', original=True)
+                    sd = self._p.read(sdp, original=True)
                 except FileNotFoundError:
                     continue
                 if aitypes.has_type(sd, rec['model']):
-                    st = self._p.read(f'{src}/{src}.PCK', original=True)
-                    nd, nl, cop = aitypes.import_type(nd, nl, sd, st, rec['model'])
+                    st = self._p.read(stp, original=True)
+                    nd, nl, cop = aitypes.import_type(nd, nl, sd, st, rec['model'],
+                                                      () if t.startswith('NPC_') else extra)
                     if cop:
                         done.append([t, src])
                     break
@@ -302,6 +330,7 @@ class Api(MediaMixin):
         if code in pgcode.LEVEL_CLASS and self._p.is_modded(ELF):
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
             nd = pgcode.npc_restore(pgcode.restore(cur, orig, pgcode.LEVEL_CLASS[code]), orig, code)
+            nd = pgcode.nohit_restore(nd, orig, code)
             if nd != cur:
                 if nd == orig:
                     self._p.revert(ELF)
@@ -332,8 +361,8 @@ class Api(MediaMixin):
         does not stack on the current one."""
         from . import levelscale
         target = float(size)
-        if not 0.2 <= target <= 5:
-            return {'error': 'Use a size between 0.2 and 5'}
+        if not 0.2 <= target <= 10:
+            return {'error': 'Use a size between 0.2 and 10'}
         cur = self.level_size(code)
         f = target / cur
         if abs(f - 1) < 1e-4:
@@ -437,6 +466,13 @@ class Api(MediaMixin):
     def _store_archive(self, path, nd):
         self._p.write(path, nd)
         self._arc.pop(path.upper(), None)
+        # a Proving Grounds level whose road changed: the program must skip a target or
+        # barrel with no road under it instead of quitting (pgcode.nohit_patch)
+        code = path.split('/')[0].upper()
+        if code in pgcode.LEVEL_CLASS and path.upper() in (f'{code}/{code}.PCK', f'{code}/MP{code}.PCK'):
+            elf = self._p.read(ELF)
+            if not pgcode.nohit_patched(elf, code):
+                self._p.write(ELF, pgcode.nohit_patch(elf, code)[0])
 
     def _tex_images(self, d, ts, wanted, out_imgs, out_alpha):
         byname = {}
@@ -531,8 +567,33 @@ class Api(MediaMixin):
         else:
             return {'error': f'unknown edit {op}'}
         self._store_archive(path, nd)
-        return {'ok': True, 'undo': len(e.undo), 'redo': len(e.redo), 'nmeshes': len(e.ids),
-                'ids': e.last_ids, 'modded': self._p.modded_files()}
+        res = {'ok': True, 'undo': len(e.undo), 'redo': len(e.redo), 'nmeshes': len(e.ids),
+               'ids': e.last_ids, 'modded': self._p.modded_files()}
+        warn = self._pg_drop_warning(code, nd)
+        if warn:
+            res['warning'] = warn
+        return res
+
+    def _pg_drop_warning(self, code, level_pck):
+        """Proving Grounds: the game drops targets and barrels onto the road at fixed spots
+        and quits to the PS2 menu when one has no road under it (pgcode.check_drops)."""
+        if code not in pgcode.LEVEL_CLASS:
+            return None
+        try:
+            r = pgcode.check_drops(level_pck, self._p.read(ELF), code)
+        except Exception:      # noqa: BLE001
+            return None
+        if not r['missed']:
+            return None
+        where = ', '.join(f'{k} ({x:.0f}, {y:.0f})' for k, x, y in r['missed'][:4])
+        more = f' and {len(r["missed"]) - 4} more' if len(r['missed']) > 4 else ''
+        if pgcode.nohit_patched(self._p.read(ELF), code):
+            return (f'{code}: the game places its targets and barrels on the road at fixed spots, and '
+                    f'{len(r["missed"])} of them now have no road under them ({where}{more}). They will be '
+                    'left out in game (the level still loads). Undo (Ctrl+Z) to keep them.')
+        return (f'{code} would not load: the game drops its targets and barrels onto the road at fixed '
+                f'spots, and {len(r["missed"])} of them now have no road under them ({where}{more}). '
+                'The game quits to the PS2 menu when that happens. Undo (Ctrl+Z), or leave road under those spots.')
 
     # ------------------------------------------------------------ models / props / water
     def _model_pack(self, d, ob):
@@ -749,6 +810,114 @@ class Api(MediaMixin):
         return {'changed': changed, 'skipped': skipped[:20], 'nskipped': len(skipped)}
 
     @safe
+    def pick_blend(self):
+        """Choose the .blend whose packed textures a model uses."""
+        import webview
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Blender file (*.blend)',))
+        if not r:
+            return {'cancelled': True}
+        return {'path': r if isinstance(r, str) else r[0]}
+
+    @safe
+    def level_new_obj(self, code, mp, opts):
+        """New level from an .obj: pick the file, then build_level_obj."""
+        import webview
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Wavefront OBJ (*.obj)',))
+        if not r:
+            return {'cancelled': True}
+        return self.build_level_obj(code, mp, r if isinstance(r, str) else r[0], opts)
+
+    REMOVE_KINDS = {'AI', 'Target', 'Weapon', 'Plane', 'Pfx', 'Sound', 'Splash'}
+
+    def build_level_obj(self, code, mp, obj_path, opts=None):
+        """The level slot's road and scenery replaced by the model (objlevel.build), with
+        auto collision; optionally the slot's props and water removed and its enemies,
+        targets, pickups and effects cleared. The start (and the weapons van) move onto
+        the model."""
+        from . import objlevel
+        o = dict(opts or {})
+        obj_text, mtl_text, images, missing = objlevel.read_files(obj_path)
+        # textures packed in a .blend (the .mtl then names files that do not exist): Blender
+        # saves each material's image out of it
+        mats = set(re.findall(r'^usemtl (.+?)\s*$', obj_text, re.M))
+        blend = o.get('blend') or None
+        if not blend and missing and o.get('blend') is not False:   # False = do not look for one
+            blend = objlevel.blend_of(obj_path, mtl_text)
+        mat_images, blend_note = None, None
+        if blend:
+            blender = objlevel.find_blender(self._p.settings.get('blender'))
+            if not blender:
+                blend_note = (f'The textures are packed in {os.path.basename(blend)}, but Blender was not found '
+                              'to read them. Install Blender, or save the images next to the .obj.')
+            else:
+                out = os.path.join(os.path.dirname(os.path.abspath(obj_path)),
+                                   os.path.splitext(os.path.basename(obj_path))[0] + '_textures')
+                mat_images = objlevel.blend_textures(blender, blend, mats, out)
+        path = self._level_pck(code, mp)
+        refs = [self._p.read(self._level_pck(c, False)) for c in ('PG1', 'FR1', 'GE1')]
+        # texture names the props archive and the program use: everything else the old
+        # scenery used is removed to make room for the model's textures
+        dname = f'{"MP" if mp else ""}{code}D.PCK'
+        keep = objlevel.names_in(self._p.read(ELF))
+        if dname in self._p.list_dir(code):
+            keep |= objlevel.names_in(self._p.read(f'{code}/{dname}'))
+        nd, rep = objlevel.build(self._p.read(path), obj_text, mtl_text, images,
+                                 up='z' if o.get('up') == 'z' else 'y', scale=float(o.get('scale') or 1.0),
+                                 auto_collision=bool(o.get('auto_collision', True)), mat_images=mat_images,
+                                 step_slopes=bool(o.get('step_slopes')), step_height=float(o.get('step_height') or 1.5),
+                                 ref_archives=refs, keep_names=keep)
+        if blend and mat_images is not None:
+            rep['blend'] = os.path.basename(blend)
+            rep['blend_textures'] = len({fn for fn, _im in mat_images.values()})
+        if blend_note:
+            rep['blend_note'] = blend_note
+        done = [path]
+        if o.get('remove_water', True):
+            nd, rep['water_bodies'] = objlevel.clear_water(nd)
+            wtr = next((n for n in self._p.list_dir(code) if n.upper() == f'{code}.WTR'), None)
+            if wtr:
+                wd, _n = objlevel.clear_water(self._p.read(f'{code}/{wtr}'))
+                self._p.write(f'{code}/{wtr}', wd)
+                done.append(f'{code}/{wtr}')
+        self._store_archive(path, nd)
+        if hasattr(self, '_edits'):
+            self._edits.pop(path.upper(), None)
+        if o.get('remove_props', True):
+            dname = f'{"MP" if mp else ""}{code}D.PCK'
+            if dname in self._p.list_dir(code):
+                dd, rep['props_removed'] = objlevel.hide_props(self._p.read(f'{code}/{dname}'))
+                self._store_archive(f'{code}/{dname}', dd)
+                done.append(f'{code}/{dname}')
+        sx, sy, sz = objlevel.spawn_point(nd)
+        rep['start'] = [round(sx, 2), round(sy, 2), round(sz, 2)]
+        files = self._p.level_files(code, mp)
+        if files['objects']:
+            of = objtxt.parse(self._p.read_text(files['objects']))
+            keep, removed = [], 0
+            for b in of.blocks:
+                van = b.kind == 'AI' and b.get('Type') in ('Weapons_Van', 'Weapons_Boat')
+                if b.kind == 'StartPos':
+                    b.set('XYZ', f'{sx:.6f} {sy:.6f} {sz:.6f}')
+                elif van:
+                    b.set('XYZ', f'{sx:.6f} {sy + 40:.6f} {sz:.6f}')
+                    b.fields = [f for f in b.fields if f[0] != 'TrigXYZ'] + [['TrigXYZ', f'{sx:.6f} {sy:.6f} {sz + 4:.6f}']]
+                elif o.get('clear_objects', True) and b.kind in self.REMOVE_KINDS:
+                    removed += 1
+                    continue
+                keep.append(b)
+            of.blocks = keep
+            self._p.write(files['objects'], objtxt.write(of))
+            done.append(files['objects'])
+            rep['objects_removed'] = removed
+        self._cat = {}
+        self._lib = None
+        res = {'ok': True, 'report': rep, 'files': done, 'modded': self._p.modded_files()}
+        warn = self._pg_drop_warning(code, nd)
+        if warn:
+            res['warning'] = warn
+        return res
+
+    @safe
     def tex_archives(self):
         out = []
         for a in self._p.texture_archives():
@@ -929,6 +1098,13 @@ class Api(MediaMixin):
 
         def run():
             try:
+                for code in pgcode.LEVEL_CLASS:          # a level that would quit at load
+                    for mp in (False, True):
+                        lp = self._level_pck(code, mp)
+                        if self._p.is_modded(lp):
+                            w = self._pg_drop_warning(code, self._p.read(lp))
+                            if w:
+                                self._job['log'].append('WARNING: ' + w)
                 out, rep = self._p.build(progress=lambda m: self._job['log'].append(m))
                 self._job['log'] += rep or ['No modded files - the output is a copy of the original.']
                 self._job['log'].append(f'Done: {out}')
@@ -955,12 +1131,23 @@ class Api(MediaMixin):
         iso = self._p.settings['out_iso'] if which == 'modded' else self._p.settings['iso']
         if not os.path.isfile(iso):
             return {'error': 'Build the modded ISO first.' if which == 'modded' else 'Original ISO not found.'}
-        if exe.lower().endswith('.app') and os.path.isdir(exe):          # macOS app bundle
-            subprocess.Popen(['open', '-a', exe, '--args', iso])
+        import re as _re
+        from . import dialogs
+        flat = _re.search(r'/flatpak/(?:app|exports/bin)/([A-Za-z0-9_.\-]+)', exe.replace('\\', '/'))
+        if flat and not os.name == 'nt':
+            # a Flatpak program cannot be started by its path inside the Flatpak tree: run it
+            # through flatpak, giving it the folder the disc image is in
+            import shutil as _sh
+            if not _sh.which('flatpak'):
+                return {'error': 'This PCSX2 is a Flatpak, but the flatpak command was not found.'}
+            subprocess.Popen(['flatpak', 'run', f'--filesystem={os.path.dirname(os.path.abspath(iso))}',
+                              flat.group(1), iso], env=dialogs.host_env())
+        elif exe.lower().endswith('.app') and os.path.isdir(exe):          # macOS app bundle
+            subprocess.Popen(['open', '-a', exe, '--args', iso], env=dialogs.host_env())
         else:
             if not os.name == 'nt' and not os.access(exe, os.X_OK):      # e.g. a downloaded AppImage
                 return {'error': f'PCSX2 is not executable: chmod +x "{exe}"'}
-            subprocess.Popen([exe, iso], cwd=os.path.dirname(exe))
+            subprocess.Popen([exe, iso], cwd=os.path.dirname(exe), env=dialogs.host_env())
         return {'ok': True, 'iso': iso}
 
     @safe

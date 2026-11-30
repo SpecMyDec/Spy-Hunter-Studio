@@ -82,6 +82,7 @@ function init() {
   });
   r.domElement.tabIndex = 0;
   r.domElement.addEventListener('keydown', onKey);
+  r.domElement.addEventListener('wheel', lookWheel, { capture: true, passive: false });
   r.domElement.addEventListener('keyup', e => V.keys.delete(e.key.toLowerCase()));
   r.domElement.addEventListener('blur', () => V.keys.clear());
   V.inited = true;
@@ -108,6 +109,7 @@ function onKey(e) {
   if (k === 'r' && !e.ctrlKey) { setRotate(); return; }
   if (k === 's' && e.shiftKey) { V.gizmo.setMode('scale'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true; return; }
   if (k === 'f') { frameSelection(); return; }
+  if (k === 'l' && !e.ctrlKey) { setLook(!V.look); return; }
   if (['w', 'a', 's', 'd', 'q', 'e', 'shift'].includes(k)) V.keys.add(k);
 }
 function setRotate() {
@@ -133,14 +135,39 @@ function loop() {
   const dt = Math.min(0.1, V.clock.getDelta());
   fly(dt);
   if (V.dirtyMarkers) { V.dirtyMarkers = false; buildMarkers(); }
+  if (V.look) lookTarget();
   V.controls.update();
   if (V.sky) V.sky.position.copy(V.camera.position);
   V.renderer.render(V.scene, V.camera);
 }
 
+const LOOK_D = 1;          // look-around mode: the orbit point sits this far ahead of the camera
+function lookTarget() {
+  const d = new THREE.Vector3(); V.camera.getWorldDirection(d);
+  V.controls.target.copy(V.camera.position).addScaledVector(d, LOOK_D);
+}
+function setLook(on) {
+  V.look = !!on;
+  const d = new THREE.Vector3(); V.camera.getWorldDirection(d);
+  if (V.look) lookTarget();
+  else V.controls.target.copy(V.camera.position).addScaledVector(d, 60);   // orbit a point ahead again
+  V.controls.minDistance = V.look ? LOOK_D * 0.5 : 0;
+  renderWorldTab();
+  toast(V.look ? 'Look around: dragging turns the camera on the spot; wheel moves forward/back; WASD/QE fly (L to switch off)'
+               : 'Orbit: dragging circles around the point ahead');
+}
+function lookWheel(e) {
+  if (!V.look) return;
+  e.preventDefault(); e.stopImmediatePropagation();
+  const d = new THREE.Vector3(); V.camera.getWorldDirection(d);
+  const step = (e.shiftKey ? 60 : 15) * Math.sign(-e.deltaY);
+  V.camera.position.addScaledVector(d, step);
+  lookTarget();
+}
+
 function fly(dt) {
   if (!V.keys.size) return;
-  const dist = V.camera.position.distanceTo(V.controls.target);
+  const dist = V.look ? 60 : V.camera.position.distanceTo(V.controls.target);
   const sp = Math.max(40, dist) * (V.keys.has('shift') ? 3 : 1) * dt;
   const fwd = new THREE.Vector3(); V.camera.getWorldDirection(fwd); fwd.z = 0; fwd.normalize();
   const right = new THREE.Vector3().crossVectors(fwd, V.camera.up).normalize();
@@ -602,7 +629,7 @@ function dropEverything() {
 }
 function resizeControls(note) {
   const cur = (LV.data && LV.data.size) || 1;
-  const f = el('input', { type: 'number', value: cur === 1 ? 2 : cur, min: 0.2, max: 5, step: 0.1, style: 'width:70px' });
+  const f = el('input', { type: 'number', value: cur === 1 ? 2 : cur, min: 0.2, max: 10, step: 0.1, style: 'width:70px' });
   const both = el('input', { type: 'checkbox' }); both.checked = true;
   return el('div', {},
     el('p', { class: cur === 1 ? 'small dim' : 'small' }, cur === 1 ? 'Now: original size' : `Now: x${+cur.toFixed(3)} of the original`),
@@ -612,7 +639,7 @@ function resizeControls(note) {
     el('button', { class: 'primary', onclick: () => resizeLevel(+f.value, both.checked) }, 'Scale everything'));
 }
 async function resizeLevel(f, both) {
-  if (!(f >= 0.2 && f <= 5)) return toast('Use a size between 0.2 and 5', true);
+  if (!(f >= 0.2 && f <= 10)) return toast('Use a size between 0.2 and 10', true);
   const cur = (LV.data && LV.data.size) || 1;
   if (Math.abs(f - cur) < 1e-3) return toast(`The level is already x${f}`, true);
   if (LV.dirty && !confirm('This level has unsaved object changes. Scaling works on the saved files, so those changes will be lost. Continue?')) return;
@@ -849,6 +876,7 @@ async function worldEdit(op, args, keepSel = false) {
   setStatus('Saving…');
   try {
     const r = await call('world_edit', LV.data.code, LV.data.mp, op, args);
+    if (r && r.warning) setTimeout(() => toast(r.warning, true), 600);
     // the editor may move edited surfaces to the end of the level (material order), so use its new ids
     const ids = keepSel ? ((r && r.ids && r.ids.length) ? r.ids : [...V.sel.keys()]) : [];
     await loadLevel(true);
@@ -1000,6 +1028,7 @@ function frameAll() {
   V.scene.fog.far = Math.max(6000, size * 2.5); V.scene.fog.near = size * 0.6;
 }
 function frameSelection() {
+  if (V.look) { V.look = false; V.controls.minDistance = 0; renderWorldTab(); }   // framing orbits the selection again
   if (V.placing) { focusOn(V.placing.obj.position.clone(), 80); return; }
   if (V.pickMode === 'surfaces' && V.highlight) { focusOn(V.gizmoTarget.position.clone(), 120); return; }
   const fi = selectedPointField();
@@ -1041,7 +1070,8 @@ function renderWorldTab() {
       check('Level props', V.show.props, v => { V.show.props = v; V.props.visible = v; }, 'Signs, lampposts, waterfalls... placed by the level\'s _ext models'),
       check('Water', V.show.water, v => { V.show.water = v; V.waterG.visible = v || V.pickMode === 'water'; }),
       check('Collision view', V.show.coll, v => { V.show.coll = v; V.world.children.forEach(m => m.material = v ? m.userData.cmat : m.userData.mat); renderWorldTab(); }, 'Colour surfaces by how they collide'),
-      check('Track line', V.show.track, v => { V.show.track = v; V.track.visible = v; }))));
+      check('Track line', V.show.track, v => { V.show.track = v; V.track.visible = v; }),
+      check('Look around (L): the camera turns on the spot', !!V.look, v => setLook(v), 'Dragging turns the camera where it stands instead of circling a point; the wheel moves forward and back'))));
   if (V.show.coll) {
     const leg = el('div', { class: 'legend' });
     for (const [k, v] of Object.entries(V.data.surfaces)) {
@@ -1175,10 +1205,71 @@ function renderWorldTab() {
       el('button', { onclick: () => window.V3D.exportObj() }, 'Export OBJ…'),
       el('button', { onclick: () => window.V3D.importObj() }, 'Import OBJ…')),
     el('p', { class: 'hint' }, 'Move vertices in Blender (do not add/delete any, keep object names), export OBJ with Y forward / Z up, import here. Collision is rebuilt on import.')));
+  box.append(newLevelSection());
   box.append(el('p', { class: 'dim small' }, `${V.data.path}: ${V.data.nmeshes} surfaces, ${V.data.nverts.toLocaleString()} vertices, ${V.data.materials.length} materials` + (V.data.modded ? ' · modded' : '')));
   const grow = (V.data.size - V.data.orig_size) / 1024;
   if (Math.abs(grow) >= 1) box.append(el('p', { class: grow > 1024 ? 'warnline' : 'dim small' },
     `Archive is ${grow > 0 ? '+' : ''}${grow.toFixed(0)} KB vs the original (${(V.data.size / 1048576).toFixed(1)} MB).` + (grow > 1024 ? ' The PS2 has little memory: test in game after big additions.' : '')));
+}
+
+/* New level from a model: the slot's road and scenery replaced by an .obj */
+const NL = { up: 'y', scale: 1, auto_collision: true, step_slopes: false, step_height: 1.5, blend: '',
+             remove_props: true, remove_water: true, clear_objects: true };
+function newLevelSection() {
+  const chk = (k, label, title) => {
+    const c = el('input', { type: 'checkbox' }); c.checked = NL[k];
+    c.addEventListener('change', () => { NL[k] = c.checked; });
+    return el('label', { class: 'row gap small', title: title || '' }, c, label);
+  };
+  const sc = el('input', { type: 'number', min: '0.001', step: 'any', value: String(NL.scale), style: 'width:80px' });
+  sc.addEventListener('change', () => { const v = parseFloat(sc.value); if (v > 0) NL.scale = v; else sc.value = NL.scale; });
+  const sh = el('input', { type: 'number', min: '0.1', step: '0.1', value: String(NL.step_height), style: 'width:64px',
+                           title: 'Steps up to this height (game units; the player car is about 5 long)' });
+  sh.addEventListener('change', () => { const v = parseFloat(sh.value); if (v > 0) NL.step_height = v; else sh.value = NL.step_height; });
+  return section('New level from a model',
+    el('p', { class: 'hint' }, `Replaces ${LV.data.code}${LV.data.mp ? ' (2-player)' : ''}'s road and scenery with an .obj model (its .mtl and textures are read from beside it). The game has a fixed set of levels, so the new level takes this level's place.`),
+    el('div', { class: 'row gap' }, el('span', { class: 'small dim' }, 'Up axis'),
+      seg([['y', 'Y up (Blender default)'], ['z', 'Z up']], NL.up, v => { NL.up = v; renderWorldTab(); })),
+    el('div', { class: 'row gap', style: 'margin-top:6px' }, el('span', { class: 'small dim' }, 'Scale'), sc,
+      el('span', { class: 'small dim' }, 'game units per model unit (the player car is about 5 long)')),
+    chk('auto_collision', 'Auto collision', 'Every face is solid; the surface type (road, grass, dirt, metal...) is guessed from the material and texture names. Materials named *nocol* or *invisible* are not solid.'),
+    el('div', { style: 'display:flex;align-items:center;gap:6px;margin-left:22px;white-space:nowrap' },
+      chk('step_slopes', 'Auto slopes on steps up to',
+        'Adds invisible ramps over steps, curbs and low ledges so the car can drive up and down them instead of being stopped. Taller drops and cliffs stay walls.'),
+      sh, el('span', { class: 'small dim' }, 'high')),
+    el('div', { class: 'small dim', style: 'margin-top:8px' }, 'Textures packed in a .blend'),
+    el('div', { style: 'display:flex;align-items:center;gap:6px' },
+      el('span', { class: 'small', style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: NL.blend || '' },
+        NL.blend ? NL.blend.replace(/^.*[\\/]/, '') : 'Auto (the one the .mtl names, beside the .obj)'),
+      el('button', { onclick: async () => { const r = await call('pick_blend'); if (r && r.path) { NL.blend = r.path; renderWorldTab(); } } }, 'Choose…'),
+      NL.blend ? el('button', { onclick: () => { NL.blend = ''; renderWorldTab(); } }, 'Auto') : ''),
+    chk('remove_props', "Remove this level's props (trees, signs, lamps)"),
+    chk('remove_water', "Remove this level's water"),
+    chk('clear_objects', 'Remove enemies, targets, pickups and effects', 'The start position and the weapons van are kept and moved onto the model.'),
+    el('div', { class: 'row gap', style: 'margin-top:8px' },
+      el('button', { class: 'primary', onclick: newLevelFromObj }, 'Choose .obj and build…')),
+    el('p', { class: 'hint' }, 'Revert level (Objects tab) brings the shipped level back.'));
+}
+async function newLevelFromObj() {
+  if (LV.dirty && !confirm('Discard unsaved changes to this level?')) return;
+  toast('Building the level… (reading textures out of a .blend can take a few minutes)');
+  const r = await call('level_new_obj', LV.data.code, LV.data.mp, { ...NL, blend: NL.blend || null });
+  if (!r || r.cancelled || r.error) return;
+  const p = r.report;
+  let msg = `New level: ${p.triangles.toLocaleString()} triangles, ${p.materials} materials, ${p.textures} textures`;
+  if (p.blend) msg += ` (from ${p.blend})`;
+  if (p.textures_reduced) msg += `, ${p.textures_reduced} shrunk to fit the PS2's memory`;
+  if (p.slopes) msg += `, ${p.slopes} slopes`;
+  if (p.props_removed) msg += `, ${p.props_removed} props removed`;
+  if (p.objects_removed) msg += `, ${p.objects_removed} objects removed`;
+  toast(msg + '. The start was moved onto the model (move it in Objects if it landed somewhere awkward).');
+  if (p.blend_note) setTimeout(() => toast(p.blend_note, true), 2000);
+  if (p.missing_textures && p.missing_textures.length)
+    setTimeout(() => toast(`Textures not found (drawn plain grey): ${p.missing_textures.join(', ')}`, true), 2800);
+  if (r.warning) setTimeout(() => toast(r.warning, true), 5600);
+  refreshState();
+  const d = await call('level_load', LV.data.code, LV.data.mp);
+  if (!d.error) { LV.dirty = false; window.setLevel(d, true); }
 }
 
 /* ---------------------------------------------------------------- Library tab */

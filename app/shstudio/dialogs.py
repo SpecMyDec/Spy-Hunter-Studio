@@ -96,7 +96,7 @@ def native_dialog(kind, save_filename='', file_types=()):
     else:
         raise RuntimeError('No file dialog available: install zenity or kdialog, '
                            'or type the path into the box.')
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    p = subprocess.run(cmd, capture_output=True, text=True, env=host_env())
     path = p.stdout.strip()
     return (path,) if p.returncode == 0 and path else None
 
@@ -106,6 +106,22 @@ def open_path(path):
     if WINDOWS:
         os.startfile(path)          # noqa: S606
     elif MAC:
-        subprocess.Popen(['open', path])
+        subprocess.Popen(['open', path], env=host_env())
     else:
-        subprocess.Popen(['xdg-open', path])
+        subprocess.Popen(['xdg-open', path], env=host_env())
+
+
+def host_env():
+    """Environment for starting the user's own programs (PCSX2, flatpak, xdg-open, zenity):
+    a frozen Linux build points LD_LIBRARY_PATH at its bundled libraries, which those
+    programs must not load - give them the original value back."""
+    env = dict(os.environ)
+    if getattr(sys, 'frozen', False) and not WINDOWS:
+        orig = env.pop('LD_LIBRARY_PATH_ORIG', None)
+        if orig is not None:
+            env['LD_LIBRARY_PATH'] = orig
+        else:
+            env.pop('LD_LIBRARY_PATH', None)
+        for k in ('QT_PLUGIN_PATH', 'QML2_IMPORT_PATH', 'QTWEBENGINE_DISABLE_SANDBOX'):
+            env.pop(k, None)
+    return env

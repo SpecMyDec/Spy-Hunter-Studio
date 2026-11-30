@@ -26,7 +26,7 @@ let toastT = null;
 function toast(msg, err = false) {
   const t = $('#toast');
   t.textContent = msg; t.className = 'show' + (err ? ' err' : '');
-  clearTimeout(toastT); toastT = setTimeout(() => t.className = '', err ? 6000 : 2600);
+  clearTimeout(toastT); toastT = setTimeout(() => t.className = '', err ? Math.max(6000, String(msg).length * 70) : 2600);
 }
 
 /* ================================================================ state / home */
@@ -37,6 +37,7 @@ function applyState(s) {
   if (s.engine && $('#engineInfo')) $('#engineInfo').textContent = 'Running on ' + s.engine;
   $('#setPcsx2').value = s.settings.pcsx2 || '';
   $('#setOut').value = s.settings.out_iso || '';
+  if ($('#optDebugMod')) $('#optDebugMod').checked = !!s.settings.debug_mod;
   const st = $('#isoStatus');
   st.textContent = s.iso_ok ? 'Spy Hunter (USA) disc found.' : s.iso_msg;
   st.className = 'status ' + (s.iso_ok ? 'ok' : 'bad');
@@ -50,6 +51,12 @@ function applyState(s) {
   $('#topstatus').textContent = s.iso_ok ? `${s.modded.length} modded file${s.modded.length === 1 ? '' : 's'} · workspace: ${s.workspace}` : s.iso_msg;
 }
 async function refreshState() { applyState(await call('state')); }
+document.addEventListener('change', async e => {
+  if (e.target && e.target.id === 'optDebugMod') {
+    applyState(await call('set_debug_mod', e.target.checked));
+    toast(e.target.checked ? 'Debug mod on: it goes into the next Build' : 'Debug mod off for the next Build');
+  }
+});
 function afterRevert(f) {
   if (LV.data && Object.values(LV.data.files).includes(f)) loadLevel();
   if (f === 'DATA/DAMAGE.TXT' && DMG.data) loadDamage();
@@ -441,6 +448,7 @@ async function saveLevel() {
     renderNpc();
   }
   toast(msg);
+  if (r.warning) setTimeout(() => toast(r.warning, true), 2800);
   if (r.imported && r.imported.length && window.V3D) V3D.levelChanged();
 }
 
