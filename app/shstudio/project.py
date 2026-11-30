@@ -217,7 +217,7 @@ class Project:
             elf = repl.get(debugmod.ELF_NAME) or self.read(debugmod.ELF_NAME, original=True)
             repl[debugmod.ELF_NAME] = debugmod.patch(elf)
             if progress:
-                progress('Debug mod on: d-pad Up no-clip, Down free camera, Left freeze time, Right freeze camera, R3 uncapped framerate')
+                progress('Debug mod on: d-pad Up no-clip, Down free camera, Left freeze time, Right freeze camera, R3 uncapped framerate, L3 double draw distance')
         out = self.settings['out_iso']
         rep = isomod.build(self.settings['iso'], out, repl, progress)
         return out, rep

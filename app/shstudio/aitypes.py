@@ -176,6 +176,10 @@ def weapon_models(elf):
     return out
 
 
+class MissingSequence(KeyError):
+    """The source level holds a texture sequence the type needs inside another object."""
+
+
 def has_type(d, model):
     return model in models.models_in(d)
 
@@ -224,6 +228,13 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
     for i in idx:
         strings |= {m.group(1).decode('latin1') for m in NAMES.finditer(sp[i].body)}
     seqs = {src_seq[k.lower()] for k in strings if k.lower() in src_seq and k.lower() not in dst_seq}
+    # a sequence the source holds only inside another object (KW2 keeps mine_bolt.vkts in
+    # nostra_generator.vk) cannot be copied: the level would crash loading the water mine,
+    # so this source will not do (the caller tries the next level with the type)
+    lost = sorted(k for k in strings if k.lower().endswith('.vkts') and k.lower() not in src_seq
+                  and k.lower() not in dst_seq)
+    if lost:
+        raise MissingSequence(f'{model}: texture sequence {lost[0]} cannot be copied from this level')
     for i in seqs:          # a sequence names its frames: textures in XX.PCK (mine_bolt01.rgba ...)
         strings |= {m.group(1).decode('latin1') for m in NAMES.finditer(sp[i].body)}
     idx |= seqs
@@ -267,8 +278,9 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
     have = {p.name for p in tp if p.cls == 'vkDMATexture'}
     srcp = {p.name: p for p in vkstream.split(src_t)[0] if p.cls == 'vkDMATexture'}
     last = max(i for i, p in enumerate(tp) if p.cls == 'vkDMATexture')
-    for t in texnames:
-        if t in have:
+    taken = set()           # source textures already copied: a model may name one texture two
+    for t in texnames:      # ways (weapon_mine.rgb / ../weapons/textures/weapon_mine.rgb), and a
+        if t in have:       # texture twice in an archive stops the level loading
             continue
         p = srcp.get(t)
         if p is None:       # named differently in the source archive: match by file name
@@ -276,9 +288,136 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
             p = next((x for n, x in srcp.items() if n.replace(chr(92), '/').split('/')[-1].lower() == key), None)
         if p is None:
             raise KeyError(f'texture {t} not found in the source level')
+        if p.name in have or id(p) in taken:
+            continue
+        taken.add(id(p))
         q = vkstream.Piece()
         q.cls, q.name, q.body, q.path, q.data_off = p.cls, p.name, p.body, p.path, p.data_off
         last += 1
         tp.insert(last, q)
         have.add(p.name)
     return new_d, vkstream.join(tp, ttail), [(p.path or '').split('/')[-1] for p in copied]
+
+
+def missing_sequences(d):
+    """Texture sequences (.vkts) the archive's models name but the archive lacks."""
+    pcs, _ = vkstream.split(d)
+    have = {(p.name or '').lower() for p in pcs if p.cls == 'vkTextureSequence'}
+    out = []
+    for p in pcs:
+        if p.cls != 'vkModel':
+            continue
+        for m in NAMES.finditer(p.body):
+            n = m.group(1).decode('latin1')
+            if n.lower().endswith('.vkts') and n.lower() not in have and n not in out:
+                out.append(n)
+    return out
+
+
+def add_sequences(dst_d, dst_t, src_d, src_t, names):
+    """Copy texture sequences (by the name the models use) and their frame textures from
+    a level that holds them as their own objects. Each goes in front of the first object
+    naming it. -> (new D.PCK, new XX.PCK, [names copied])"""
+    sp = vkstream.split(src_d)[0]
+    src = {(p.name or '').lower(): p for p in sp if p.cls == 'vkTextureSequence'}
+    dp, tail = vkstream.split(dst_d)
+    tp, ttail = vkstream.split(dst_t)
+    srct = {p.name: p for p in vkstream.split(src_t)[0] if p.cls == 'vkDMATexture'}
+    have_t = {p.name for p in tp if p.cls == 'vkDMATexture'}
+    last = max(i for i, p in enumerate(tp) if p.cls == 'vkDMATexture')
+    done = []
+    for n in names:
+        p = src.get(n.lower())
+        if p is None:
+            continue
+        key = n.encode('latin1') + bytes(1)
+        at = next((i for i, x in enumerate(dp) if key in x.body), None)
+        if at is None:
+            continue
+        q = vkstream.Piece()
+        q.cls, q.name, q.body, q.path, q.data_off = p.cls, p.name, p.body, p.path, p.data_off
+        dp.insert(at, q)
+        for m in NAMES.finditer(p.body):              # its frames
+            t = m.group(1).decode('latin1')
+            if t in srct and t not in have_t:
+                f = srct[t]
+                r = vkstream.Piece()
+                r.cls, r.name, r.body, r.path, r.data_off = f.cls, f.name, f.body, f.path, f.data_off
+                last += 1
+                tp.insert(last, r)
+                have_t.add(t)
+        done.append(n)
+    if not done:
+        return dst_d, dst_t, []
+    return vkstream.join(dp, tail), vkstream.join(tp, ttail), done
+
+
+PLAYER_DIR = '../rom/ps2/data/vehicles/civilians/'   # where ShInterceptor::load looks
+
+
+def _renamed(piece, old_base, new_base, new_path):
+    """A copy of a vkModel object under another name (its own name: u32 length + name,
+    early in the header) and path."""
+    body = bytearray(piece.body)
+    ob, nb = (old_base + chr(0)).encode('latin1'), (new_base + chr(0)).encode('latin1')
+    k = body.find(ob, 0, 200)
+    if k < 4 or struct.unpack_from('<I', body, k - 4)[0] != len(ob):
+        raise ValueError(f'cannot rename {old_base}')
+    body[k - 4:k + len(ob)] = struct.pack('<I', len(nb)) + nb
+    q = vkstream.Piece()
+    q.cls, q.name, q.data_off = piece.cls, piece.name, piece.data_off
+    q.body, q.path = bytes(body), new_path
+    return q
+
+
+def add_player_vehicle(d, model, names=('player.vk', 'player_wheels_blur.vk')):
+    """The player's start vehicle (the disguise ShInterceptor::load hangs on the spy car):
+    copies of the vehicle's model and wheels under names[0] / names[1], in the player
+    folder, right after the originals (which the archive must already hold: import the
+    type first). Wheels: <stem>_wheels.vk, else <stem>_wheels_blur.vk, else an invisible
+    stand-in. Copies made for an earlier choice are replaced. -> new D.PCK bytes"""
+    pcs, tail = vkstream.split(d)
+
+    def base(p):
+        return (p.path or '').replace(chr(92), '/').split('/')[-1]
+    pcs = [p for p in pcs if base(p).lower() not in (names[0].lower(), names[1].lower())]
+    stem = model[:-3] if model.lower().endswith('.vk') else model
+    at = next((i for i, p in enumerate(pcs) if p.cls == 'vkModel' and base(p).lower() == model.lower()), None)
+    if at is None:
+        raise KeyError(f'{model} is not in the level')
+    pcs.insert(at + 1, _renamed(pcs[at], base(pcs[at]), names[0], PLAYER_DIR + names[0]))
+    w = next((i for suffix in ('_wheels.vk', '_wheels_blur.vk') for i, p in enumerate(pcs)
+              if p.cls == 'vkModel' and base(p).lower() == (stem + suffix).lower()), None)
+    if w is not None:
+        pcs.insert(w + 1, _renamed(pcs[w], base(pcs[w]), names[1], PLAYER_DIR + names[1]))
+        return vkstream.join(pcs, tail)
+    # no wheels model: the weapons van's, shrunk to nothing (every level has it)
+    d2 = vkstream.join(pcs, tail)
+    van = next((p for p in pcs if base(p).lower() == 'weapons_van_wheels.vk'), None)
+    if van is None:
+        raise KeyError('no wheels model to stand in')
+    pcs.insert(at + 2, _renamed(van, base(van), names[1], PLAYER_DIR + names[1]))
+    d2 = vkstream.join(pcs, tail)
+    return _shrink_nodes(d2, names[1])
+
+
+def _shrink_nodes(d, model_name):
+    """Every named node of a model scaled to nothing (an invisible stand-in)."""
+    import numpy as np
+    ms = models.models_in(d)
+    ob = ms.get(model_name)
+    if ob is None:
+        return d
+    r = models.read_model(d, ob)
+    b = bytearray(d)
+    seg = bytes(d[ob.start:ob.end])
+    for nd in (r['nodes'] if r else []):
+        L = np.asarray(nd['local'], np.float32)
+        old = struct.pack('<16f', *L.ravel())
+        if not nd['name'] or seg.count(old) != 1:
+            continue
+        S = L.copy()
+        S[:3, :3] *= 1e-4
+        o = ob.start + seg.find(old)
+        b[o:o + 64] = struct.pack('<16f', *S.ravel())
+    return bytes(b)

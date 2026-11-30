@@ -1204,7 +1204,11 @@ function renderWorldTab() {
     el('div', { class: 'row gap' },
       el('button', { onclick: () => window.V3D.exportObj() }, 'Export OBJ…'),
       el('button', { onclick: () => window.V3D.importObj() }, 'Import OBJ…')),
-    el('p', { class: 'hint' }, 'Move vertices in Blender (do not add/delete any, keep object names), export OBJ with Y forward / Z up, import here. Collision is rebuilt on import.')));
+    el('p', { class: 'hint' }, 'Move vertices in Blender (do not add/delete any, keep object names), export OBJ with Y forward / Z up, import here. Collision is rebuilt on import.'),
+    el('div', { class: 'row gap', style: 'margin-top:8px' },
+      el('button', { onclick: () => window.V3D.exportCollision() }, 'Export collision OBJ…'),
+      el('button', { onclick: () => window.V3D.importCollision() }, 'Import collision OBJ…')),
+    el('p', { class: 'hint' }, 'Collision mesh: one material per surface type (surf2_concrete_asphalt, surf6_grass, ...). Imported meshes are invisible and solid; the material name sets the surface (surfN_ prefix, or words like grass, dirt, metal). Materials named drive_through are left out. Keep it simple: a few thousand triangles.')));
   box.append(newLevelSection());
   box.append(el('p', { class: 'dim small' }, `${V.data.path}: ${V.data.nmeshes} surfaces, ${V.data.nverts.toLocaleString()} vertices, ${V.data.materials.length} materials` + (V.data.modded ? ' · modded' : '')));
   const grow = (V.data.size - V.data.orig_size) / 1024;
@@ -1366,6 +1370,26 @@ window.V3D = {
     if (V.inited) buildWater();
     renderWorldTab();
     V.renderer && V.renderer.domElement.focus();
+  },
+  exportCollision: async () => {
+    const r = await call('collision_export', LV.data.code, LV.data.mp);
+    if (r && !r.cancelled && !r.error) toast(`Exported ${r.triangles.toLocaleString()} collision triangles to ${r.saved}`);
+  },
+  importCollision: async () => {
+    const pk = await call('collision_pick', LV.data.code, LV.data.mp);
+    if (!pk || pk.cancelled || pk.error) return;
+    let replace = false;
+    if (pk.has_collision) {
+      replace = confirm('This level already has collision.\n\nOK = overwrite it: the level\'s own surfaces become drive-through and only the imported mesh is solid.\nCancel = keep it and add the imported mesh to it.');
+    }
+    toast('Importing the collision mesh…');
+    const r = await call('collision_import', LV.data.code, LV.data.mp, pk.path, replace);
+    if (!r || r.error) return;
+    toast(`Collision: ${r.report.triangles.toLocaleString()} triangles ${replace ? 'replace the level\'s own' : 'added'}` +
+          (r.report.skipped ? `, ${r.report.skipped} drive-through left out` : '') + `. Level archive ${r.report.size_mb} MB.`);
+    if (r.warning) setTimeout(() => toast(r.warning, true), 2500);
+    refreshState();
+    if (V.visible) await loadLevel(true);
   },
   exportObj: async () => { const r = await call('world_export_obj', LV.data.code, LV.data.mp); if (!r.cancelled) toast(`Exported ${r.meshes} surfaces to ${r.saved}`); },
   importObj: async () => {

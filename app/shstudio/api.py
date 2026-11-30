@@ -301,11 +301,30 @@ class Api(MediaMixin):
                     continue
                 if aitypes.has_type(sd, rec['model']):
                     st = self._p.read(stp, original=True)
-                    nd, nl, cop = aitypes.import_type(nd, nl, sd, st, rec['model'],
-                                                      () if t.startswith('NPC_') else extra)
+                    try:
+                        nd, nl, cop = aitypes.import_type(nd, nl, sd, st, rec['model'],
+                                                          () if t.startswith('NPC_') else extra)
+                    except aitypes.MissingSequence:
+                        continue        # e.g. KW2's Sedan (its water mine): try the next level
                     if cop:
                         done.append([t, src])
                     break
+        # repair: a sequence the level's models name but it lacks (a Sedan copied from KW2
+        # by 1.8.2 or older brought its water mine without mine_bolt.vkts: no load)
+        lost = [n for n in aitypes.missing_sequences(nd)
+                if n not in aitypes.missing_sequences(shipped_d)]
+        for c, _n in LEVELS:
+            if not lost:
+                break
+            try:
+                sd = self._p.read(f'{c}/{c}D.PCK', original=True)
+                st = self._p.read(f'{c}/{c}.PCK', original=True)
+            except FileNotFoundError:
+                continue
+            nd, nl, got = aitypes.add_sequences(nd, nl, sd, st, lost)
+            for g in got:
+                done.append([g, c])
+            lost = [n for n in lost if n not in got]
         if nd is not dd:
             self._store_archive(dpath, nd)
         if nl is not ld:
@@ -327,6 +346,16 @@ class Api(MediaMixin):
             self._arc.pop(path.upper(), None)
             if hasattr(self, '_edits'):
                 self._edits.pop(path.upper(), None)
+        if self._p.is_modded(ELF):              # this level's player car back to the game's choice
+            from . import playercar
+            cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
+            nd = playercar.set_level(cur, orig, self._level_no(code), 0)
+            if nd != cur:
+                if nd == orig:
+                    self._p.revert(ELF)
+                else:
+                    self._p.write(ELF, nd)
+                reverted.append(ELF)
         if code in pgcode.LEVEL_CLASS and self._p.is_modded(ELF):
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
             nd = pgcode.npc_restore(pgcode.restore(cur, orig, pgcode.LEVEL_CLASS[code]), orig, code)
@@ -341,6 +370,94 @@ class Api(MediaMixin):
         self._lib = None
         r = self.level_load(code, mp)
         r['reverted'] = reverted
+        return r
+
+    # ------------------------------------------------------------ player car
+    def _level_no(self, code):
+        return [c for c, _n in LEVELS].index(code) + 1
+
+    @safe
+    def player_car_get(self, code):
+        """The level's spy car and its three stages (start, after the 1st van, after the
+        2nd): each the spy car (None) or a vehicle type."""
+        from . import playercar
+        n = self._level_no(code)
+        elf = self._p.read(ELF)
+        car = playercar.get(elf, n) & 3
+        st = playercar.stages(elf, n)
+        saved = (self._p.settings.get('player_stages') or {}).get(code)
+        if not saved:                            # chosen with 1.6.1-1.7.1: one vehicle
+            pv = (self._p.settings.get('player_vehicles') or {}).get(code)
+            saved = [pv, None, None] if pv else [None, None, None]
+        vehicles = [v for v in dict.fromkeys(x for x in saved if x)]      # vehicle 1, vehicle 2
+        names = [None if k == 0 else (vehicles[k - 1] if k - 1 < len(vehicles) else None) for k in st]
+        return {'car': car, 'stages': names, 'effective': playercar.effective(n, car), 'names': playercar.NAMES,
+                'default': playercar.effective(n, 0)}
+
+    @safe
+    def player_car_set(self, code, car, stages=None):
+        """The level's spy car (0 = the game's choice, 1 = the original G-6155, 2 = the
+        type-2 car) and what the player drives in each stage: [start, after the 1st weapons
+        van, after the 2nd (and later)], each None (the spy car) or a vehicle type; at most
+        two different vehicles. The models are copied into the level as needed."""
+        from . import aitypes, playercar, vkstream
+        car = int(car)
+        stages = ((list(stages) if stages else []) + [None, None, None])[:3]
+        n = self._level_no(code)
+        vehicles = list(dict.fromkeys(x for x in stages if x))
+        if len(vehicles) > 2:
+            return {'error': 'At most two different vehicles per level (the spy car can always be used)'}
+        bt = aitypes.bot_types(self._p.read(ELF))
+        for v in vehicles:
+            if v not in bt or v in aitypes.NOT_ON_DISC:
+                return {'error': f'{v} has no model on the disc'}
+        copied = []
+        names = self._p.list_dir(code)
+        spy = playercar.effective(n, car)
+        src = playercar.SOURCE_LEVEL[spy]
+        model, extra, mp_model = playercar.CAR_MODELS[spy]
+        for mp in (False, True):                 # the spy car (story and 2-player)
+            pre = 'MP' if mp else ''
+            dname, tname = f'{pre}{code}D.PCK', f'{pre}{code}.PCK'
+            if dname not in names or tname not in names:
+                continue
+            sd = self._p.read(f'{src}/{pre}{src}D.PCK')
+            st = self._p.read(f'{src}/{pre}{src}.PCK')
+            dd, dt = self._p.read(f'{code}/{dname}'), self._p.read(f'{code}/{tname}')
+            have_src = {(p.path or '').replace(chr(92), '/').split('/')[-1].lower() for p in vkstream.split(sd)[0]}
+            nd, nt, cop = aitypes.import_type(dd, dt, sd, st, mp_model if mp else model,
+                                              [e for e in extra if e.lower() in have_src])
+            if cop:
+                self._store_archive(f'{code}/{dname}', nd)
+                self._store_archive(f'{code}/{tname}', nt)
+                copied += [f'{dname}: {c}' for c in cop]
+        # the vehicles: copied in (if the level lacks them) and again under the names the
+        # disguise loader reads (vehicle 1: player.vk ..., vehicle 2: player2.vk ...)
+        if vehicles:
+            copied += [f'{t} from {sl}' for t, sl in self._ensure_ai_types(code, False, set(vehicles))]
+            dpath = f'{code}/{code}D.PCK'
+            dd = self._p.read(dpath)
+            for i, v in enumerate(vehicles):
+                dd = aitypes.add_player_vehicle(dd, bt[v]['model'], playercar.VEH_NAMES[i])
+            self._store_archive(dpath, dd)
+        codes = tuple(0 if x is None else vehicles.index(x) + 1 for x in stages)
+        ps = dict(self._p.settings.get('player_stages') or {})
+        ps[code] = stages if vehicles else None
+        self._p.set('player_stages', {k: v for k, v in ps.items() if v})
+        elf = self._p.read(ELF)
+        orig = self._p.read(ELF, original=True)
+        new = playercar.set_level(elf, orig, n, car, codes)
+        if new != elf:
+            if new == orig:
+                self._p.revert(ELF)
+            else:
+                self._p.write(ELF, new)
+        self._arc.clear()
+        if hasattr(self, '_edits'):
+            self._edits.clear()
+        r = self.player_car_get(code)
+        r['copied'] = copied
+        r['modded'] = self._p.modded_files()
         return r
 
     @safe
@@ -783,6 +900,62 @@ class Api(MediaMixin):
         with open(os.path.join(folder, f'{code}.mtl'), 'w') as f:
             f.write(mtl)
         return {'saved': folder, 'meshes': len(w.meshes)}
+
+    @safe
+    def collision_export(self, code, mp):
+        """The level's collision as <code>_collision.obj/.mtl in a chosen folder."""
+        import webview
+        from . import collisionmesh
+        r = self._file_dialog(webview.FileDialog.FOLDER)
+        if not r:
+            return {'cancelled': True}
+        folder = r if isinstance(r, str) else r[0]
+        obj, mtl, counts = collisionmesh.export(self._p.read(self._level_pck(code, mp)))
+        name = f'{code}{"_2P" if mp else ""}_collision'
+        with open(os.path.join(folder, name + '.obj'), 'w') as f:
+            f.write(obj.replace('mtllib collision.mtl', f'mtllib {name}.mtl'))
+        with open(os.path.join(folder, name + '.mtl'), 'w') as f:
+            f.write(mtl)
+        return {'saved': os.path.join(folder, name + '.obj'), 'triangles': sum(counts.values()),
+                'surfaces': {str(k): v for k, v in counts.items()}}
+
+    @safe
+    def collision_pick(self, code, mp):
+        """Choose a collision .obj; says whether the level has collision to overwrite."""
+        import webview
+        from . import collisionmesh
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Wavefront OBJ (*.obj)',))
+        if not r:
+            return {'cancelled': True}
+        return {'path': r if isinstance(r, str) else r[0],
+                'has_collision': collisionmesh.has_collision(self._p.read(self._level_pck(code, mp)))}
+
+    @safe
+    def collision_import(self, code, mp, path, replace, up='y', scale=1.0):
+        """Add the .obj as invisible collision; replace = the level's own surfaces become
+        drive-through first, so only the imported mesh is solid."""
+        from . import collisionmesh
+        lp = self._level_pck(code, mp)
+        old = self._p.read(lp)
+        with open(path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        refs = [self._p.read(self._level_pck(c, False)) for c in ('PG1', 'FR1', 'GE1')]
+        nd, rep = collisionmesh.import_mesh(old, text, refs, up='z' if up == 'z' else 'y',
+                                            replace=bool(replace), scale=float(scale or 1.0))
+        self._store_archive(lp, nd)
+        if hasattr(self, '_edits'):
+            self._edits.pop(lp.upper(), None)
+        rep['surfaces'] = {str(k): v for k, v in rep['surfaces'].items()}
+        rep['size_mb'] = round(len(nd) / 1048576, 1)
+        rep['grew_mb'] = round((len(nd) - len(old)) / 1048576, 1)
+        res = {'ok': True, 'report': rep, 'modded': self._p.modded_files()}
+        if rep['grew_mb'] > 2:
+            res['warning'] = (f'The level grew by {rep["grew_mb"]} MB ({rep["size_mb"]} MB now). The PS2 has little memory: '
+                              'use a simpler collision mesh (a few thousand triangles) if the level does not load.')
+        warn = self._pg_drop_warning(code, nd)
+        if warn:
+            res['warning'] = (res.get('warning', '') + ' ' + warn).strip()
+        return res
 
     @safe
     def world_import_obj(self, code, mp):

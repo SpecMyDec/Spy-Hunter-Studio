@@ -176,8 +176,60 @@ async function loadLevel() {
   setLevel(d, true);
 }
 
+/* What you drive: the spy car (default / G-6155 / type-2) and three stages - the start,
+   after the 1st weapons van, after the 2nd (and later) - each the spy car or a vehicle */
+function carTypes() {
+  return ((LV.data.all_types || {}).AI || []).filter(t => !/^(Weapons_Van|Weapons_Boat)$/.test(t));
+}
+function fillStage(sel, val, withNoChange) {
+  sel.innerHTML = '';
+  if (withNoChange) sel.append(el('option', { value: '=' }, 'No change'));
+  sel.append(el('option', { value: '' }, 'Spy car'));
+  const g = el('optgroup', { label: 'Vehicles' });
+  for (const t of carTypes()) g.append(el('option', { value: t }, t.replace(/_/g, ' ')));
+  sel.append(g);
+  sel.value = val;
+  if (sel.selectedIndex < 0) sel.selectedIndex = 0;
+}
+async function refreshCar() {
+  const s = $('#lvCar'); if (!s || !LV.data) return;
+  const r = await call('player_car_get', LV.data.code);
+  if (!r || r.error) return;
+  s.innerHTML = '';
+  s.append(el('option', { value: '0' }, `Game default (${r.default === 1 ? 'G-6155' : 'type-2'})`),
+           el('option', { value: '1' }, 'G-6155 (original)'), el('option', { value: '2' }, 'Type-2 spy car'));
+  s.value = String(r.car);
+  const [s0, s1, s2] = r.stages.map(x => x || '');
+  fillStage($('#lvStart'), s0, false);
+  fillStage($('#lvVan1'), s1 === s0 ? '=' : s1, true);
+  fillStage($('#lvVan2'), s2 === s1 ? '=' : s2, true);
+}
+async function applyCar() {
+  const v0 = $('#lvStart').value;
+  const v1 = $('#lvVan1').value === '=' ? v0 : $('#lvVan1').value;
+  const v2 = $('#lvVan2').value === '=' ? v1 : $('#lvVan2').value;
+  const stages = [v0 || null, v1 || null, v2 || null];
+  const distinct = [...new Set(stages.filter(Boolean))];
+  if (distinct.length > 2) { toast('At most two different vehicles per level (the spy car can always be used)', true); return refreshCar(); }
+  if (distinct.length) toast(`Copying ${distinct.map(t => t.replace(/_/g, ' ')).join(' and ')} into ${LV.data.code}…`);
+  const r = await call('player_car_set', LV.data.code, +$('#lvCar').value, stages);
+  if (!r || r.error) return refreshCar();
+  const nm = x => x ? x.replace(/_/g, ' ') : (r.effective === 1 ? 'G-6155' : 'type-2 spy car');
+  const st = r.stages;
+  toast(`${LV.data.code}: start in the ${nm(st[0])}` +
+        (st[1] !== st[0] ? `, the ${nm(st[1])} after the 1st weapons van` : '') +
+        (st[2] !== st[1] ? `, the ${nm(st[2])} after the 2nd` : ''));
+  refreshCar();
+  refreshState();
+  if (window.V3D) V3D.levelChanged();
+}
+document.addEventListener('change', e => {
+  if (!e.target || !LV.data) return;
+  if (['lvCar', 'lvStart', 'lvVan1', 'lvVan2'].includes(e.target.id)) applyCar();
+});
 function setLevel(d, frame) {
   LV.data = d;
+  refreshCar();
   LV.blocks = d.blocks.map(b => ({ kind: b.kind, index: b.index, pre: b.pre, fields: b.fields.map(f => [...f]) }));
   LV.npc = d.npc ? d.npc.map(r => ({ ...r })) : null;
   LV.pfx = d.pfx ? d.pfx.map(r => ({ ...r })) : null;

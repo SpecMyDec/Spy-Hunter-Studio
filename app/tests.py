@@ -343,6 +343,37 @@ def main():
         _both = debugmod.patch(_pg)
         assert pgcode.nohit_patched(_both, 'PG1') and debugmod.is_patched(_both)
         _blob, _fr, _nc = debugmod.build_code()
+        # player car per level: spy car and stages, patch in and out, models copied
+        from shstudio import playercar
+        _p1 = playercar.set_level(_orig, _orig, 1, 2)
+        assert playercar.is_patched(_p1) and playercar.get(_p1, 1) == 2 and playercar.get(_p1, 7) == 0
+        assert playercar.set_level(_p1, _orig, 1, 0) == _orig
+        assert playercar.effective(1, 0) == 1 and playercar.effective(7, 0) == 2 and playercar.effective(7, 1) == 1
+        _p2 = playercar.set_level(_orig, _orig, 3, 0, (1, 0, 2))
+        assert playercar.stages(_p2, 3) == (1, 0, 2) and playercar.get(_p2, 3) & playercar.STAGED
+        assert playercar.set_level(_p2, _orig, 3, 0) == _orig
+        _r = api.player_car_set('GE1', 2)
+        assert _r['effective'] == 2 and any('interceptor2.vk' in c for c in _r['copied'])
+        assert any('rear_gun' in c for c in _r['copied'])
+        assert playercar.get(api._p.read('SLUS_200.56'), 2) == 2
+        # stages: start in a vehicle, the spy car at the 1st van, another vehicle at the 2nd
+        _r = api.player_car_set('PG1', 0, ['Hummer_Nostra', None, 'Bullet_Bike'])
+        assert _r['stages'] == ['Hummer_Nostra', None, 'Bullet_Bike'] and not _r.get('error'), _r
+        _ms = models.models_in(api._p.read('PG1/PG1D.PCK'))
+        assert {'player.vk', 'player_wheels_blur.vk', 'player2.vk', 'player2_wheels_blur.vk'} <= set(_ms)
+        assert playercar.stages(api._p.read('SLUS_200.56'), 1) == (1, 0, 2)
+        assert api.player_car_set('VE1', 0, ['Bullet_Bike', 'Hummer_Nostra', 'Road_Lord']).get('error')
+        _r = api.player_car_set('KW1', 0, [None, 'Bullet_Bike', 'Bullet_Bike'])
+        assert _r['stages'] == [None, 'Bullet_Bike', 'Bullet_Bike'], _r
+        # the Sedan: KW2 holds its water mine's mine_bolt.vkts inside another object, so it
+        # comes from a level it can be copied from whole (a 1.8.2 copy crashed PG1 on load)
+        from shstudio import aitypes as _at
+        _seq0 = set(_at.missing_sequences(api._p.read('PG1/PG1D.PCK', original=True)))
+        _r = api.player_car_set('PG1', 0, [None, 'Soldier', 'Sedan'])
+        assert not _r.get('error') and not any('from KW2' in c for c in _r['copied']), _r
+        assert set(_at.missing_sequences(api._p.read('PG1/PG1D.PCK'))) <= _seq0
+        # a 1.6.x/1.7.x table converts: legacy SWITCH bit -> spy car, then the vehicle
+        assert playercar._legacy_stages(playercar.LEGACY_SWITCH) == (0 | 1 << 2 | 1 << 4)
         assert len(_blob) == debugmod.CAVE_SIZE and debugmod.CAVE <= _fr < _nc < debugmod.DATA
     print(f"tests passed ({n} files round-tripped, {len(ts)} menu textures, {nworld} level geometries, {nsnd} sounds, {nanim} animations)")
 

@@ -17,7 +17,8 @@ index of the triangle's first vertex (every strip triangle is one leaf, so the
 visible triangles are the collision). The top tree root box is padded by 2.
 
 A mesh can be left out of collision by not giving its triangles leaves
-(Mesh.collide = False). The game reads collision only through these trees.
+(Mesh.collide = False), or single triangles (Mesh.skip). The game reads collision only
+through these trees (but a group with no leaf at all crashes it).
 """
 import struct
 
@@ -28,18 +29,21 @@ EPS = 0.01
 
 
 class Mesh:
-    def __init__(self, mat, lens, verts, collide=True):
+    def __init__(self, mat, lens, verts, collide=True, skip=None):
         self.mat = mat
         self.lens = list(lens)
         self.v = verts            # structured array VDT (copy, writable)
         self.collide = collide
+        # strip triangles (by the mesh-local index of their first vertex) left out of the
+        # collision tree although the mesh collides
+        self.skip = set(skip or ())
 
     @property
     def ntri(self):
         return sum(l - 2 for l in self.lens)
 
     def copy(self):
-        return Mesh(self.mat, self.lens, self.v.copy(), self.collide)
+        return Mesh(self.mat, self.lens, self.v.copy(), self.collide, self.skip)
 
 
 class Group:
@@ -111,13 +115,13 @@ class Track:
                         leaves.add(c & 0x7fff)
             base = 0
             for m in g.meshes:
-                k, any_leaf = base, False
+                starts, k = [], 0
                 for ln in m.lens:
-                    if k in leaves:
-                        any_leaf = True
-                        break
+                    starts += [k + i for i in range(ln - 2)]
                     k += ln
-                m.collide = any_leaf or (nc == 0 and False)
+                inside = [t for t in starts if base + t in leaves]
+                m.collide = bool(inside)
+                m.skip = set(starts) - set(inside) if inside else set()
                 base += len(m.v)
             t.groups.append(g)
         t.tail = b[o:]
@@ -184,6 +188,8 @@ class Track:
                 k = 0
                 for ln in m.lens:
                     for i in range(ln - 2):
+                        if k + i in m.skip:
+                            continue
                         t = P[k + i:k + i + 3]
                         tris_lo.append(t.min(0))
                         tris_hi.append(t.max(0))

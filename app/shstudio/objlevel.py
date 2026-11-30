@@ -85,20 +85,83 @@ def parse_obj(text):
     return np.array(pos, np.float64).reshape(-1, 3), np.array(uv, np.float64).reshape(-1, 2), faces, mtllib
 
 
+# map_Kd options and how many values each takes (the file name is what follows them)
+_MAP_OPTS = {'-blendu': 1, '-blendv': 1, '-boost': 1, '-mm': 2, '-o': 3, '-s': 3, '-t': 3,
+             '-texres': 1, '-clamp': 1, '-bm': 1, '-imfchan': 1, '-type': 1, '-cc': 1}
+
+
+def _map_file(rest):
+    """The file of a map_* line after its options (it may contain spaces)."""
+    toks = rest.split()
+    i = 0
+    while i < len(toks) and toks[i].startswith('-') and toks[i].lower() in _MAP_OPTS:
+        n = _MAP_OPTS[toks[i].lower()]
+        i += 1
+        k = 0
+        while k < n and i < len(toks):           # numbers / on / off / a channel letter
+            if re.fullmatch(r'-?[\d.]+(e-?\d+)?|on|off|[rgbmlz]', toks[i], re.I):
+                i += 1
+                k += 1
+            else:
+                break
+    return ' '.join(toks[i:]).strip().strip('"') or None
+
+
 def parse_mtl(text):
-    """{material: texture file (map_Kd) or None}"""
-    out, cur = {}, None
+    """{material: texture file (map_Kd, else map_Ka) or None}"""
+    out, ka, cur = {}, {}, None
     for line in (text or '').splitlines():
-        parts = line.strip().split()
+        line = line.strip()
+        parts = line.split(None, 1)
         if not parts:
             continue
-        if parts[0] == 'newmtl':
-            cur = ' '.join(parts[1:])
+        key = parts[0].lower()
+        if key == 'newmtl':
+            cur = parts[1].strip() if len(parts) > 1 else ''
             out[cur] = None
-        elif parts[0].lower() == 'map_kd' and cur is not None:
-            # options such as -s 1 1 1 may come first: the file is the last item
-            out[cur] = parts[-1]
+        elif cur is not None and len(parts) > 1 and key in ('map_kd', 'map_ka'):
+            f = _map_file(parts[1])
+            if key == 'map_kd':
+                out[cur] = f
+            else:
+                ka[cur] = f
+    for m, f in ka.items():
+        if not out.get(m):
+            out[m] = f
     return out
+
+
+def find_file(name, dirs):
+    """A file by the name an .obj/.mtl gives (Windows paths, any letter case): at that
+    path, then by its file name in each folder and the folders right under it. -> path or None"""
+    name = (name or '').strip().strip('"').replace(chr(92), '/')
+    if not name:
+        return None
+    if os.path.isabs(name) and os.path.isfile(name):
+        return name
+    for d in dirs:
+        p = os.path.join(d, name)
+        if os.path.isfile(p):
+            return p
+    base = name.split('/')[-1].lower()
+    for d in dirs:
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for e in entries:
+            if e.lower() == base and os.path.isfile(os.path.join(d, e)):
+                return os.path.join(d, e)
+        for e in entries:                         # one folder down (textures/, images/, ...)
+            sub = os.path.join(d, e)
+            if os.path.isdir(sub):
+                try:
+                    for f in os.listdir(sub):
+                        if f.lower() == base and os.path.isfile(os.path.join(sub, f)):
+                            return os.path.join(sub, f)
+                except OSError:
+                    pass
+    return None
 
 
 def _clone_texture(pieces, template, new_name, img, level_folder):
@@ -327,7 +390,7 @@ def build(level_pck, obj_text, mtl_text, images, *, up='y', scale=1.0, auto_coll
         else:
             f = mtl.get(mat) if mat else None
             if f:
-                nm = os.path.basename(f.replace(chr(92), '/'))
+                nm = f.replace(chr(92), '/').split('/')[-1]
                 k = nm.lower()
                 img = images.get(k)
                 if img is None and nm not in report['missing_textures']:
@@ -526,36 +589,32 @@ def clear_water(d):
 
 def read_files(obj_path):
     """The .obj, its .mtl (mtllib, else <name>.mtl beside it) and the textures it names
-    (looked for at the given path, beside the .mtl and beside the .obj).
-    -> (obj_text, mtl_text, {texture basename lower: PIL image}, [textures not found])"""
+    (find_file: Windows paths and any letter case are fine, next to the .mtl / .obj or one
+    folder down). -> (obj_text, mtl_text, {texture basename lower: PIL image}, [not found])"""
     from PIL import Image
     folder = os.path.dirname(os.path.abspath(obj_path))
     with open(obj_path, encoding='utf-8', errors='replace') as f:
         obj_text = f.read()
     _P, _UV, _F, mtllib = parse_obj_header(obj_text)
-    cands = [mtllib] if mtllib else []
-    cands.append(os.path.splitext(os.path.basename(obj_path))[0] + '.mtl')
     mtl_text, mtl_dir = '', folder
-    for c in cands:
-        p = c if os.path.isabs(c) else os.path.join(folder, c)
-        if os.path.isfile(p):
+    for c in ([mtllib] if mtllib else []) + [os.path.splitext(os.path.basename(obj_path))[0] + '.mtl']:
+        p = find_file(c, [folder])
+        if p:
             with open(p, encoding='utf-8', errors='replace') as f:
                 mtl_text = f.read()
             mtl_dir = os.path.dirname(p)
             break
     images, missing = {}, []
+    dirs = [mtl_dir] + ([folder] if folder != mtl_dir else [])
     for tex in {t for t in parse_mtl(mtl_text).values() if t}:
-        t = tex.replace(chr(92), '/')
-        base = os.path.basename(t)
-        for p in (t if os.path.isabs(t) else os.path.join(mtl_dir, t), os.path.join(mtl_dir, base),
-                  os.path.join(folder, base)):
-            if os.path.isfile(p):
-                try:
-                    images[base.lower()] = Image.open(p).convert('RGBA')
-                except Exception:      # noqa: BLE001
-                    continue
-                break
-        else:
+        base = tex.replace(chr(92), '/').split('/')[-1]
+        p = find_file(tex, dirs)
+        try:
+            images[base.lower()] = Image.open(p).convert('RGBA') if p else None
+        except Exception:      # noqa: BLE001
+            images[base.lower()] = None
+        if images[base.lower()] is None:
+            del images[base.lower()]
             missing.append(base)
     return obj_text, mtl_text, images, missing
 
@@ -563,7 +622,8 @@ def read_files(obj_path):
 def parse_obj_header(text):
     """Only the mtllib line (cheap): -> (None, None, None, mtllib)"""
     for line in text.splitlines():
-        if line.startswith('mtllib '):
+        line = line.strip()
+        if line[:7].lower() == 'mtllib' + ' ' or line[:7].lower() == 'mtllib' + chr(9):
             return None, None, None, line[7:].strip()
     return None, None, None, None
 

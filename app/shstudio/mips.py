@@ -100,6 +100,8 @@ class Asm:
     def slt(self, rd, rs, rt): self._R(rs, rt, rd, 0, 0x2a)
     def sltu(self, rd, rs, rt): self._R(rs, rt, rd, 0, 0x2b)
     def sll(self, rd, rt, sa): self._R('zero', rt, rd, sa, 0)
+    def srl(self, rd, rt, sa): self._R('zero', rt, rd, sa, 2)
+    def srlv(self, rd, rt, rs): self._R(rs, rt, rd, 0, 6)
     def move(self, rd, rs): self.addu(rd, rs, 'zero')
     def jr(self, rs): self._R(rs, 'zero', 'zero', 0, 8)
     def jalr(self, rs): self._R(rs, 'zero', 'ra', 0, 9)
@@ -111,6 +113,7 @@ class Asm:
     def lui(self, rt, imm): self._I(0x0f, 'zero', rt, imm)
     def lh(self, rt, off, base): self._I(0x21, base, rt, off)
     def lw(self, rt, off, base): self._I(0x23, base, rt, off)
+    def lbu(self, rt, off, base): self._I(0x24, base, rt, off)
     def sw(self, rt, off, base): self._I(0x2b, base, rt, off)
     def ld(self, rt, off, base): self._I(0x37, base, rt, off)
     def sd(self, rt, off, base): self._I(0x3f, base, rt, off)
@@ -146,6 +149,7 @@ class Asm:
     def neg_s(self, fd, fs): self._F(0x10, 0, _f(fs), _f(fd), 7)
     def cvt_s_w(self, fd, fs): self._F(0x14, 0, _f(fs), _f(fd), 0x20)
     def c_lt_s(self, fs, ft): self._F(0x10, _f(ft), _f(fs), 0, 0x34)
+    def c_eq_s(self, fs, ft): self._F(0x10, _f(ft), _f(fs), 0, 0x32)
 
     def bc1t(self, t):
         def enc(pc):

@@ -10,6 +10,9 @@ toggled in game with the d-pad (which the game does not use while driving).
     D-pad Right  freeze camera: the camera stays where it is while the car drives on
     R3           uncapped framerate: no frame limiter and no wait for vertical sync (the
                  game moves by measured frame time, so it still plays at the right speed)
+    L3           draw distance x2: the level's cull radius, the camera's fog range and its
+                 far clip doubled (and doubled again when the game changes them), the sky
+                 dome scaled x2 to match
 
 A new level starts with the d-pad toggles off; uncapped framerate stays until R3 again.
 Each toggle shows what changed ("FREEZE TIME ON" ...) at the top right for 2 seconds.
@@ -33,8 +36,12 @@ How it hooks in (SLUS_200.56, symbols kept by the game):
   mod keeps its own position and heading for the car; FRAME moves them by the stick and
   puts the car there (ShMotion::reset, setSpeed 0) before the level update and again after
   it, so whatever collision pushed the car in between is undone before it is drawn.
-* Freeze time also stops the mission clock (ShGame::stopTimer / startTimer, as the pause
-  menu does).
+* Freeze time also stops the mission clock without stopping the game's timer (the main
+  loop takes the frame time ShGame+0x18 from it, and the camera's swivel needs that):
+  ShGame::getElapsedTime (0x12f7d0) jumps to GE_WRAP, which returns the timer minus the
+  time spent frozen (held still while frozen) to everything (mission clock, objectives,
+  enemy timers); the main loop's two frame-time calls (0x12f474, 0x12f488) call GE_RAW
+  (the original) and ShGame::resetTimer's call (0x12f844) calls GE_RESET (frozen total 0).
 * Uncapped framerate: vkWindow::endDraw busy-waits until vkWindow+0xc milliseconds have
   passed since the last frame, then waits for vsync if vkWindow+8 has bit 0x10; the mod
   saves both and sets 0 / clears the bit (the window = ShGame+0x28). R3 = ShController
@@ -46,6 +53,12 @@ How it hooks in (SLUS_200.56, symbols kept by the game):
   right-aligned at the top right (text coordinates: x 0..512, y up from the bottom).
   (Drawn from inside the HUD draw the
   text never showed: that is the wrong point of the frame.)
+* Draw distance (DRAWDIST, called by FRAME after the level update): ShLevel+0x12e4c cull
+  radius, vkCamera (ShCamera+0x1d0) fog range +0xad8/+0xadc (setFogRange) and near/far
+  +0xab8/+0xabc/+0xac0 (setNearFar). The values found when it is switched on (or whenever
+  the game changes them) are kept and put back when it is switched off.
+* A second cave, ShHUD::addMenu (0x1401f8, 4500 bytes, also a dead debug-menu builder),
+  holds the alerts and DRAWDIST.
 * The code and its variables live in ShCamera::addMenu (0x120d70, 3080 bytes), a debug
   menu builder that nothing in the release game calls.
 """
@@ -90,11 +103,16 @@ MOTION_SET_SPEED = 0x192cd8          # (motion, speed)
 GAME_PTR = 0x356258
 FRAME_ADVANCE = 0x280208             # vkFrameAdvance
 FRAME_ADVANCE_CALL = 0x157574        # its call in ShLevel::draw
+MAKE_XYZ = 0x271260                  # vkMatrix::makeXYZ(matrix, x, y, z)
+SKY_XYZ_CALL = 0x156f9c              # ShLevel::draw: the sky dome's matrix (at the camera)
 TEXT_SET_COLOR = 0x2bbb90            # vk2dText::setColor(r, g, b, a), 0..1
 TEXT_DRAW = 0x2baf98                 # vk2dText::drawText(text, x, y)
 VK_GET_TIME = 0x27ed18               # seconds
-GAME_STOP_TIMER = 0x12f7f0           # ShGame::stopTimer (the mission clock)
-GAME_START_TIMER = 0x12f7c8          # ShGame::startTimer
+GET_ELAPSED = 0x12f7d0               # ShGame::getElapsedTime (the mission clock)
+GET_ELAPSED_ORIG = bytes.fromhex('f0ffbd27' '0000bfff')   # its first two instructions
+TIMER_SECONDS = 0x28f390             # vkTimer::getSeconds
+ELAPSED_RAW_CALLS = (0x12f474, 0x12f488)                  # run loop: frame time
+ELAPSED_RESET_CALL = 0x12f844                             # ShGame::resetTimer
 LEVEL_PTR = 0x35625c
 FRAME_DT = 0x39355c                  # seconds this frame
 
@@ -106,14 +124,19 @@ IN_LX, IN_LY, IN_RX, IN_RY, IN_UP, IN_DOWN, IN_FAST = 0x40, 0x44, 0x48, 0x4c, 0x
 TPOS, THPR, MAT = 0x60, 0x70, 0x80
 NPOS, NHEAD = 0xc0, 0xcc             # no-clip: its own position and heading
 ALERT_STR, ALERT_X, ALERT_END = 0xd0, 0xd4, 0xd8   # the alert shown, its x, until when
+FREEZE_START, FROZEN_TOTAL = 0xe0, 0xe4             # mission clock while frozen
 
 # alert texts: (name, flag); "<name> ON" / "<name> OFF"
-ALERTS = ['FREEZE TIME', 'FREEZE CAMERA', 'NO CLIP', 'FREE CAMERA', 'UNCAPPED FPS']
+ALERTS = ['FREEZE TIME', 'FREEZE CAMERA', 'NO CLIP', 'FREE CAMERA', 'UNCAPPED FPS', 'FAR VIEW']   # letters only (the font has no digits); short (left HUD)
+CAVE2, CAVE2_SIZE = 0x1401f8, 4500                 # ShHUD::addMenu: alerts, draw distance
+SET_FOG_RANGE, SET_NEAR_FAR = 0x2a0820, 0x2894b0   # vkCamera::setFogRange(min, max), setNearFar(n, f, x)
+EXT = {}                                           # cave-2 labels, for the cave-1 code
+TEST_DOCK = None                                   # tests: address of the docking check to call on Select
 ALERT_OF_FLAG = {0x00: 0, 0x04: 1, 0x08: 2, 0x0c: 3}      # FT FC NC CAM
 CHAR_W = 15.2                        # the HUD font's advance (ShHUD::drawTextMessage)
 ALERT_RIGHT = 445                    # right edge of the alert text (text x runs 0..512): left of the speed dial
 ALERT_Y = 398                        # y counts up from the bottom (the HUD's speed digits are at 383)
-DATA_SIZE = 0xe0
+DATA_SIZE = 0xf0
 
 
 def _frame(a, noclip_addr):
@@ -136,9 +159,24 @@ def _frame(a, noclip_addr):
     a.beq('t0', 's0', 'samelvl')
     a.nop()
     a.sw('s0', LASTLVL, 's1')
-    for f in (FT, FC, NC, CAM, CAMSET):
+    for f in (FT, FC, NC, CAM, CAMSET, FROZEN_TOTAL):
         a.sw('zero', f, 's1')
     a.label('samelvl')
+    if TEST_DOCK:                                        # tests only: Select = a van docking
+        a.lw('t0', 0x18, 's2')
+        a.lw('t1', 0x58, 's2')
+        a.beq('t0', 'zero', 'tdskip')
+        a.nop()
+        a.bne('t1', 'zero', 'tdskip')
+        a.nop()
+        a.addiu('sp', 'sp', -0x10)
+        a.sd('s4', 0, 'sp')
+        a.move('s4', 's3')
+        a.jal(TEST_DOCK)
+        a.nop()
+        a.ld('s4', 0, 'sp')
+        a.addiu('sp', 'sp', 0x10)
+        a.label('tdskip')
     # R3: uncapped framerate on / off (the window's frame limiter and vsync wait)
     a.lw('t0', 0x54, 's2')
     a.lw('t1', 0x94, 's2')
@@ -156,7 +194,7 @@ def _frame(a, noclip_addr):
     a.sw('t2', UNCAP, 's1')
     a.sw('t3', TPOS, 's1')                               # (keep the window over the call)
     a.addiu('a0', 'zero', 2 * 4)
-    a.jal('SET_ALERT')
+    a.jal(EXT['SET_ALERT'])
     a.addu('a0', 'a0', 't2')
     a.lw('t3', TPOS, 's1')
     a.lw('t2', UNCAP, 's1')
@@ -193,21 +231,25 @@ def _frame(a, noclip_addr):
         a.xori('t2', 't2', 1)
         a.sw('t2', flag, 's1')
         a.addiu('a0', 'zero', 2 * ALERT_OF_FLAG[flag])
-        a.jal('SET_ALERT')
+        a.jal(EXT['SET_ALERT'])
         a.addu('a0', 'a0', 't2')                         # + 1 = ON
         a.lw('t2', flag, 's1')
         if flag == FT:                                   # the mission clock stops / goes on
             a.lui('a0', hi_lo(GAME_PTR)[0])
             a.lw('a0', hi_lo(GAME_PTR)[1], 'a0')
-            a.bne('t2', 'zero', 'ftstop')
+            a.jal('GE_RAW')
             a.nop()
-            a.jal(GAME_START_TIMER)
+            a.lw('t2', FT, 's1')
+            a.beq('t2', 'zero', 'ftoff')
             a.nop()
             a.b(skip)
-            a.nop()
-            a.label('ftstop')
-            a.jal(GAME_STOP_TIMER)
-            a.nop()
+            a.swc1('f0', FREEZE_START, 's1')             # frozen from now
+            a.label('ftoff')
+            a.lwc1('f1', FREEZE_START, 's1')             # total += now - start
+            a.sub_s('f0', 'f0', 'f1')
+            a.lwc1('f1', FROZEN_TOTAL, 's1')
+            a.add_s('f1', 'f1', 'f0')
+            a.swc1('f1', FROZEN_TOTAL, 's1')
         if flag == NC:                                   # no-clip on: from where the car is
             a.beq('t2', 'zero', skip)
             a.nop()
@@ -265,7 +307,7 @@ def _frame(a, noclip_addr):
                      (0x38, IN_UP), (0x30, IN_DOWN), (0x24, IN_FAST)):
         a.lw('t0', src, 's2')
         a.sw('t0', dst, 's1')
-    for off in list(range(0x08, 0x40, 4)) + [0x50]:     # not the d-pad or R3 (toggles)
+    for off in range(0x08, 0x40, 4):                    # not the d-pad, L3 or R3 (toggles)
         a.sw('zero', off, 's2')
     a.label('noinput')
     # no-clip: move (unless the free camera has the stick) and put the car there
@@ -282,6 +324,8 @@ def _frame(a, noclip_addr):
     a.move('a1', 'zero')
     a.jal('NC_STEP')                                     # no-clip: the car back where it belongs
     a.move('a0', 'zero')
+    a.jal(EXT['DRAWDIST'])                               # L3: draw distance x2
+    a.nop()
     # free camera: move, then place the camera
     a.lw('t0', CAM, 's1')
     a.beq('t0', 'zero', 'done')
@@ -614,16 +658,215 @@ def _alerts(a):
         a.raw(t.encode('ascii') + b'\0')
 
 
+def _elapsed(a):
+    """GE_RAW = the original ShGame::getElapsedTime; GE_WRAP = it minus the time frozen;
+    GE_RESET = frozen total 0 (the timer is being reset), then GE_RAW."""
+    a.label('GE_RAW')
+    a.addiu('sp', 'sp', -0x10)
+    a.sd('ra', 0, 'sp')
+    a.jal(TIMER_SECONDS)
+    a.lw('a0', 0x24, 'a0')
+    a.ld('ra', 0, 'sp')
+    a.jr('ra')
+    a.addiu('sp', 'sp', 0x10)
+    a.label('GE_WRAP')
+    a.addiu('sp', 'sp', -0x10)
+    a.sd('ra', 0, 'sp')
+    a.jal('GE_RAW')
+    a.nop()
+    a.li('t0', DATA)
+    a.lw('t1', FT, 't0')
+    a.beq('t1', 'zero', 'genotfrozen')
+    a.nop()
+    a.lwc1('f0', FREEZE_START, 't0')                     # held still while frozen
+    a.label('genotfrozen')
+    a.lwc1('f1', FROZEN_TOTAL, 't0')
+    a.sub_s('f0', 'f0', 'f1')
+    a.ld('ra', 0, 'sp')
+    a.jr('ra')
+    a.addiu('sp', 'sp', 0x10)
+    a.label('GE_RESET')
+    a.li('t0', DATA)
+    a.sw('zero', FROZEN_TOTAL, 't0')
+    a.j('GE_RAW')
+    a.sw('zero', FT, 't0')
+
+
+DD_ON, DD_APPLIED, DD_BASE_CULL, DD_APP_CULL = 0x00, 0x04, 0x08, 0x0c
+DD_BASE_FMIN, DD_BASE_FMAX, DD_APP_FMIN, DD_APP_FMAX, DD_BASE_FAR, DD_APP_FAR = 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24
+
+
+def _drawdist(a):
+    """DRAWDIST (from FRAME: s0 = the level, s2 = the controller, s3 = the player)."""
+    a.label('DRAWDIST')
+    a.addiu('sp', 'sp', -0x40)
+    a.sd('ra', 0, 'sp')
+    a.sd('s4', 0x10, 'sp')
+    a.sd('s5', 0x20, 'sp')
+    a.li('s4', 'DD_DATA')
+    a.lw('t0', 0x50, 's2')                               # L3 pressed (down now, up last frame)
+    a.lw('t1', 0x90, 's2')
+    a.beq('t0', 'zero', 'ddnot')
+    a.nop()
+    a.bne('t1', 'zero', 'ddnot')
+    a.nop()
+    a.lw('t2', DD_ON, 's4')
+    a.xori('t2', 't2', 1)
+    a.sw('t2', DD_ON, 's4')
+    a.addiu('a0', 'zero', 2 * ALERTS.index('FAR VIEW'))
+    a.jal('SET_ALERT')
+    a.addu('a0', 'a0', 't2')
+    a.label('ddnot')
+    a.beq('s3', 'zero', 'ddret')
+    a.nop()
+    a.lw('s5', 0xc48, 's3')                              # ShCamera
+    a.beq('s5', 'zero', 'ddret')
+    a.nop()
+    a.lw('s5', 0x1d0, 's5')                              # its vkCamera
+    a.beq('s5', 'zero', 'ddret')
+    a.nop()
+    a.lui('t0', 1)
+    a.addu('t0', 's0', 't0')                             # level + 0x10000
+    a.lw('t2', DD_ON, 's4')
+    a.bne('t2', 'zero', 'ddon')
+    a.nop()
+    # off: put back what it changed
+    a.lw('t3', DD_APPLIED, 's4')
+    a.beq('t3', 'zero', 'ddret')
+    a.nop()
+    a.sw('zero', DD_APPLIED, 's4')
+    a.lwc1('f0', DD_BASE_CULL, 's4')
+    a.swc1('f0', 0x2e4c, 't0')
+    a.move('a0', 's5')
+    a.lwc1('f12', DD_BASE_FMIN, 's4')
+    a.jal(SET_FOG_RANGE)
+    a.lwc1('f13', DD_BASE_FMAX, 's4')
+    a.move('a0', 's5')
+    a.lwc1('f12', 0xab8, 's5')
+    a.lwc1('f13', DD_BASE_FAR, 's4')
+    a.jal(SET_NEAR_FAR)
+    a.lwc1('f14', 0xac0, 's5')
+    a.b('ddret')
+    a.nop()
+    a.label('ddon')
+    a.lw('t3', DD_APPLIED, 's4')
+    a.lwc1('f0', 0x2e4c, 't0')                           # cull radius
+    a.lwc1('f1', DD_APP_CULL, 's4')
+    a.beq('t3', 'zero', 'cullnew')
+    a.nop()
+    a.c_eq_s('f0', 'f1')
+    a.bc1t('cullok')
+    a.nop()
+    a.label('cullnew')
+    a.swc1('f0', DD_BASE_CULL, 's4')
+    a.add_s('f0', 'f0', 'f0')
+    a.swc1('f0', DD_APP_CULL, 's4')
+    a.swc1('f0', 0x2e4c, 't0')
+    a.label('cullok')
+    a.lwc1('f0', 0xad8, 's5')                            # fog range
+    a.lwc1('f2', 0xadc, 's5')
+    a.lwc1('f1', DD_APP_FMIN, 's4')
+    a.lwc1('f3', DD_APP_FMAX, 's4')
+    a.beq('t3', 'zero', 'fognew')
+    a.nop()
+    a.c_eq_s('f0', 'f1')
+    a.bc1f('fognew')
+    a.nop()
+    a.c_eq_s('f2', 'f3')
+    a.bc1t('fogok')
+    a.nop()
+    a.label('fognew')
+    a.swc1('f0', DD_BASE_FMIN, 's4')
+    a.swc1('f2', DD_BASE_FMAX, 's4')
+    a.add_s('f12', 'f0', 'f0')
+    a.add_s('f13', 'f2', 'f2')
+    a.swc1('f12', DD_APP_FMIN, 's4')
+    a.swc1('f13', DD_APP_FMAX, 's4')
+    a.jal(SET_FOG_RANGE)
+    a.move('a0', 's5')
+    a.label('fogok')
+    a.lw('t3', DD_APPLIED, 's4')
+    a.lwc1('f0', 0xabc, 's5')                            # far clip
+    a.lwc1('f1', DD_APP_FAR, 's4')
+    a.beq('t3', 'zero', 'farnew')
+    a.nop()
+    a.c_eq_s('f0', 'f1')
+    a.bc1t('farok')
+    a.nop()
+    a.label('farnew')
+    a.swc1('f0', DD_BASE_FAR, 's4')
+    a.add_s('f13', 'f0', 'f0')
+    a.swc1('f13', DD_APP_FAR, 's4')
+    a.move('a0', 's5')
+    a.lwc1('f12', 0xab8, 's5')
+    a.jal(SET_NEAR_FAR)
+    a.lwc1('f14', 0xac0, 's5')
+    a.label('farok')
+    a.addiu('t3', 'zero', 1)
+    a.sw('t3', DD_APPLIED, 's4')
+    a.label('ddret')
+    a.ld('ra', 0, 'sp')
+    a.ld('s4', 0x10, 'sp')
+    a.ld('s5', 0x20, 'sp')
+    a.jr('ra')
+    a.addiu('sp', 'sp', 0x40)
+
+
+def _skyxyz(a):
+    """SKYXYZ (in place of ShLevel::draw's makeXYZ for the sky dome): the dome's matrix,
+    scaled x2 while the draw distance is doubled, so the far scenery stays inside it."""
+    a.label('SKYXYZ')
+    a.addiu('sp', 'sp', -0x20)
+    a.sd('ra', 0, 'sp')
+    a.sd('s0', 0x10, 'sp')
+    a.jal(MAKE_XYZ)
+    a.move('s0', 'a0')
+    a.li('t0', 'DD_DATA')
+    a.lw('t1', DD_ON, 't0')
+    a.beq('t1', 'zero', 'skyret')
+    a.nop()
+    a.lif('f1', 2.0)
+    for off in (0x00, 0x14, 0x28):
+        a.lwc1('f0', off, 's0')
+        a.mul_s('f0', 'f0', 'f1')
+        a.swc1('f0', off, 's0')
+    a.label('skyret')
+    a.ld('ra', 0, 'sp')
+    a.ld('s0', 0x10, 'sp')
+    a.jr('ra')
+    a.addiu('sp', 'sp', 0x20)
+
+
+def build_cave2():
+    """-> (cave 2 bytes, labels): the alerts and DRAWDIST, with their data."""
+    a = Asm(CAVE2)
+    _alerts(a)
+    _drawdist(a)
+    _skyxyz(a)
+    while a.pc % 16:
+        a.nop()
+    a.label('DD_DATA')
+    a.raw(bytes(0x30))
+    code = a.assemble()
+    assert len(code) <= CAVE2_SIZE, len(code)
+    return code + bytes(CAVE2_SIZE - len(code)), dict(a.labels)
+
+
 def build_code():
-    """-> (cave bytes, FRAME address, NOCLIP address)"""
+    """-> (cave bytes, FRAME address, NOCLIP address); cave 2 in build_code.cave2"""
+    blob2, labels2 = build_cave2()
+    EXT.clear()
+    EXT.update(labels2)
     a = Asm(CAVE)
     _frame(a, None)
     _noclip(a)
     _nc_step(a)
     _filters(a)
-    _alerts(a)
+    _elapsed(a)
     code = a.assemble()
     build_code.labels = dict(a.labels)
+    build_code.labels.update(labels2)
+    build_code.cave2 = blob2
     assert CAVE + len(code) <= DATA, f'code too big: {len(code)} bytes'
     blob = code + bytes(DATA - CAVE - len(code)) + bytes(DATA_SIZE)
     blob += bytes(CAVE_SIZE - len(blob))
@@ -671,8 +914,25 @@ def patch(elf):
     if struct.unpack_from('<I', b, oa)[0] != (3 << 26) | (FRAME_ADVANCE >> 2):
         raise ValueError('The game program is not the expected version (frame advance call differs)')
     sites.append((oa, (3 << 26) | ((labels['LEVEL_ALERT'] >> 2) & 0x3ffffff)))
+    osk = hitpoints.v2o(elf, SKY_XYZ_CALL)
+    if struct.unpack_from('<I', b, osk)[0] != (3 << 26) | (MAKE_XYZ >> 2):
+        raise ValueError('The game program is not the expected version (sky dome call differs)')
+    sites.append((osk, (3 << 26) | ((labels['SKYXYZ'] >> 2) & 0x3ffffff)))
+    og = hitpoints.v2o(elf, GET_ELAPSED)
+    if bytes(b[og:og + 8]) != GET_ELAPSED_ORIG:
+        raise ValueError('The game program is not the expected version (getElapsedTime differs)')
+    jal_ge = (3 << 26) | (GET_ELAPSED >> 2)
+    for addr, target in [(x, 'GE_RAW') for x in ELAPSED_RAW_CALLS] + [(ELAPSED_RESET_CALL, 'GE_RESET')]:
+        o = hitpoints.v2o(elf, addr)
+        if struct.unpack_from('<I', b, o)[0] != jal_ge:
+            raise ValueError(f'The game program is not the expected version (call at {addr:#x} differs)')
+        sites.append((o, (3 << 26) | ((labels[target] >> 2) & 0x3ffffff)))
+    sites.append((og, (2 << 26) | ((labels['GE_WRAP'] >> 2) & 0x3ffffff)))     # j GE_WRAP
+    sites.append((og + 4, 0))                                                   # nop
     oc = hitpoints.v2o(elf, CAVE)
     b[oc:oc + CAVE_SIZE] = blob
+    oc2 = hitpoints.v2o(elf, CAVE2)
+    b[oc2:oc2 + CAVE2_SIZE] = build_code.cave2
     b[oh:oh + len(HOOK_ORIG)] = _hook_bytes(frame)
     struct.pack_into('<I', b, hitpoints.v2o(elf, VTABLE_SLOT), noclip)
     for o, w in sites:
@@ -685,7 +945,8 @@ def restore(elf, orig):
     if not is_patched(elf):
         return elf
     b = bytearray(elf)
-    for va, n in [(CAVE, CAVE_SIZE), (HOOK, len(HOOK_ORIG)), (VTABLE_SLOT, 4), (FRAME_ADVANCE_CALL, 4)] + \
+    for va, n in [(CAVE, CAVE_SIZE), (CAVE2, CAVE2_SIZE), (HOOK, len(HOOK_ORIG)), (VTABLE_SLOT, 4), (FRAME_ADVANCE_CALL, 4), (SKY_XYZ_CALL, 4),
+                  (GET_ELAPSED, 8), (ELAPSED_RESET_CALL, 4)] + [(x, 4) for x in ELAPSED_RAW_CALLS] + \
             [(a, 4) for a, _w, _k in FREEZE_SITES]:
         o = hitpoints.v2o(elf, va)
         b[o:o + n] = orig[o:o + n]
