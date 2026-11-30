@@ -57,7 +57,7 @@ button:disabled { opacity: .5; cursor: default; }
 .log { background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; padding: 12px; min-height: 200px; max-width: 1100px; white-space: pre-wrap; font-family: var(--mono); font-size: 12px; }
 .toolbar { display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: var(--bg2); border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .toolbar .sep { width: 1px; height: 22px; background: var(--line); }
-.seg { display: inline-flex; }
+.seg { display: inline-flex; flex-wrap: wrap; }
 .seg button { border-radius: 0; }
 .seg button:first-child { border-radius: 4px 0 0 4px; }
 .seg button:last-child { border-radius: 0 4px 4px 0; }
@@ -217,3 +217,7 @@ table.t td.n input { width: 64px; }
 
 .surflist { max-height: 320px; min-height: 80px; }
 .surflist .it .k { width: 56px; }
+/* AI lines editor */
+.tag { display: inline-flex; align-items: center; gap: 2px; padding: 1px 2px 1px 6px; border: 1px solid var(--line); border-radius: 10px; font-size: 11px; }
+.tag button.x { padding: 0 5px; border: 0; background: none; line-height: 1.2; }
+.wsec button.on { background: var(--accent2); color: #fff; border-color: var(--accent2); }

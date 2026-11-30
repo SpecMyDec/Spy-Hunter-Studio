@@ -2,13 +2,15 @@
    Works in game coordinates directly (Z up). Shares the level state (LV, blocks,
    selection) with the 2D map in app.js.
 
-   Click picks: Objects (spawns/targets...), Surfaces (level geometry), Water (paint cells).
+   Click picks: Objects (spawns/targets...), Surfaces (level geometry), Water (paint cells),
+   AI lines (the road graph the AI drives on: ailines.js).
    Keys in the view: G move, R rotate, Shift+S scale, F frame, Del delete, Ctrl+D duplicate,
    Ctrl+Z / Ctrl+Y undo/redo (geometry), Ctrl+C / Ctrl+V copy/paste surfaces,
    Enter places a preview (library model / collision shape), Esc cancels. WASD/QE fly. */
 import * as THREE from 'three';
 import { OrbitControls } from './OrbitControls.js';
 import { TransformControls } from './TransformControls.js';
+import { createAI } from './ailines.js';
 
 const V = {
   inited: false, visible: false, key: null, loading: false,
@@ -61,15 +63,21 @@ function init() {
   V.gizmo.addEventListener('objectChange', onGizmoChange);
   V.scene.add(V.gizmo);
   V.texLoader = new THREE.TextureLoader();
+  V.ai = createAI({ V, ray, setRay, raycastWorld, groundZ, renderWorldTab, focusOn,
+                    onSaved: r => { LV.data.splines = r.segments.flatMap(sg => sg.lanes.map(l => l.points)).concat(r.bank || []); buildTrack(); } });
+  V.ai.group.visible = false;
+  V.scene.add(V.ai.group);
 
   new ResizeObserver(resize).observe(host);
   let down = null, painting = false;
   r.domElement.addEventListener('pointerdown', e => {
     down = [e.clientX, e.clientY];
-    if (V.pickMode === 'water' && e.button === 0 && !V.gizmo.axis) { painting = true; V.controls.enabled = false; paintWater(e); }
+    if (V.ai.onDown(e)) { down = null; return; }
+    if (V.pickMode === 'water' && e.button === 0 && !V.gizmo.axis) { painting = true; V.controls.enabled = false; waterSnapshot(); paintWater(e); }
   });
-  r.domElement.addEventListener('pointermove', e => { if (painting) paintWater(e); });
+  r.domElement.addEventListener('pointermove', e => { if (painting) paintWater(e); else V.ai.onMove(e); });
   window.addEventListener('pointerup', e => {
+    if (V.ai.onUp(e)) return;
     if (painting) { painting = false; V.controls.enabled = true; return; }
     if (e.target !== r.domElement) return;
     if (!down || Math.abs(e.clientX - down[0]) + Math.abs(e.clientY - down[1]) > 4 || e.button !== 0) return;
@@ -90,11 +98,12 @@ function init() {
 }
 
 function onKey(e) {
+  if (V.ai && V.ai.key(e)) return;
   const k = e.key.toLowerCase();
   const surf = V.pickMode === 'surfaces';
   const mine = () => { e.preventDefault(); e.stopPropagation(); };
   if (e.ctrlKey && k === 'a') { mine(); if (!selectAll3d()) selectAllObjects(); return; }
-  if (e.ctrlKey && k === 'z') { mine(); if (surf) worldEdit('undo', {}); return; }
+  if (e.ctrlKey && k === 'z') { mine(); if (surf) worldEdit('undo', {}); else if (V.pickMode === 'water') undoWater(); return; }
   if (e.ctrlKey && (k === 'y' || (e.shiftKey && k === 'z'))) { mine(); if (surf) worldEdit('redo', {}); return; }
   if (e.ctrlKey && k === 'c' && surf) { mine(); copySel(); return; }
   if (e.ctrlKey && k === 'v' && surf) { mine(); pasteClip(); return; }
@@ -138,6 +147,7 @@ function loop() {
   if (V.look) lookTarget();
   V.controls.update();
   if (V.sky) V.sky.position.copy(V.camera.position);
+  if (V.pickMode === 'ai') V.ai.scaleHandles();
   V.renderer.render(V.scene, V.camera);
 }
 
@@ -219,9 +229,11 @@ async function loadLevel(force = false) {
     if (V.key !== key) {
       V.texCache = {};
       buildTrack();
+      V.ai.reset();
+      if (V.pickMode === 'ai') { V.track.visible = false; V.ai.enter(LV.data.code); }
       setStatus('Loading models and water…');
       const [m, w] = await Promise.all([call('level_models', LV.data.code, LV.data.mp), call('level_water', LV.data.code, LV.data.mp)]);
-      V.mdl = m; V.templates = {}; V.waterData = w; V.waterDirty.clear();
+      V.mdl = m; V.templates = {}; V.waterData = w; V.waterDirty.clear(); V.waterUndo = [];
       buildProps(); buildWater(); buildSky();
     }
     V.key = key;
@@ -383,13 +395,27 @@ function paintWater(e) {
   }
   if (changed) { V.waterDirty.add(best.bi); buildWater(); renderWorldTab(); }
 }
+function waterSnapshot() {
+  // one undo step per stroke: every body's cells and which bodies were unsaved
+  if (!V.waterData) return;
+  V.waterUndo = V.waterUndo || [];
+  V.waterUndo.push({ masks: V.waterData.bodies.map(w => w.maskArr.slice()), dirty: new Set(V.waterDirty) });
+  if (V.waterUndo.length > 50) V.waterUndo.shift();
+}
+function undoWater() {
+  const st = (V.waterUndo || []).pop();
+  if (!st) return;
+  st.masks.forEach((m, bi) => { V.waterData.bodies[bi].maskArr = m; });
+  V.waterDirty = st.dirty;
+  buildWater(); renderWorldTab();
+}
 async function saveWater() {
   for (const bi of V.waterDirty) {
     const w = V.waterData.bodies[bi];
     let s = ''; w.maskArr.forEach(c => s += String.fromCharCode(c));
     await call('water_save', LV.data.code, bi, btoa(s));
   }
-  V.waterDirty.clear(); refreshState(); renderWorldTab(); toast('Water saved');
+  V.waterDirty.clear(); V.waterUndo = []; refreshState(); renderWorldTab(); toast('Water saved');
 }
 
 /* ---------------------------------------------------------------- object markers */
@@ -484,6 +510,7 @@ function raycastWorld(e) {
 }
 function pick(e) {
   if (V.placing) return;
+  if (V.pickMode === 'ai') { V.ai.click(e); return; }
   dropEverything();
   setRay(e);
   if (V.allMode) {
@@ -1081,10 +1108,12 @@ function renderWorldTab() {
     box.append(leg);
   }
   box.append(section('Click picks',
-    seg([['all', 'All'], ['objects', 'Objects'], ['surfaces', 'Surfaces'], ['props', 'Props'], ['water', 'Water']], V.allMode ? 'all' : V.pickMode, m => window.V3D.setPickMode(m)),
+    seg([['all', 'All'], ['objects', 'Objects'], ['surfaces', 'Surfaces'], ['props', 'Props'], ['water', 'Water'], ['ai', 'AI lines']], V.allMode ? 'all' : V.pickMode, m => window.V3D.setPickMode(m)),
     V.allMode ? el('p', { class: 'hint' }, `All: a click picks whatever is under the cursor (object, prop or surface) and the panel below follows it (now: ${V.pickMode}). Ctrl+A selects everything: objects, surfaces and props.`) : null,
     V.pickMode === 'objects' ? el('div', {}, check('Snap objects to the ground while dragging', V.snap, v => V.snap = v),
       el('p', { class: 'hint' }, 'Click a marker or model, then G move / R turn (heading). Edits go in the Objects list; Save level writes them.')) : ''));
+
+  if (V.pickMode === 'ai') box.append(section('AI driving lines', V.ai.panel()));
 
   if (V.everything) {
     box.append(section('Everything selected',
@@ -1195,7 +1224,8 @@ function renderWorldTab() {
         seg([[1, '1'], [3, '3'], [5, '5']], V.brush, v => { V.brush = v; renderWorldTab(); })),
       el('div', { class: 'row gap', style: 'margin-top:8px' },
         el('button', { class: 'primary', disabled: !V.waterDirty.size, onclick: saveWater }, 'Save water'),
-        el('button', { disabled: !V.waterDirty.size, onclick: async () => { const w = await call('level_water', LV.data.code, LV.data.mp); V.waterData = w; V.waterDirty.clear(); buildWater(); renderWorldTab(); } }, 'Discard')),
+        el('button', { disabled: !(V.waterUndo && V.waterUndo.length), onclick: undoWater, title: 'Take back the last stroke (Ctrl+Z)' }, 'Undo'),
+        el('button', { disabled: !V.waterDirty.size, onclick: async () => { const w = await call('level_water', LV.data.code, LV.data.mp); V.waterData = w; V.waterDirty.clear(); V.waterUndo = []; buildWater(); renderWorldTab(); }, title: 'Throw away every unsaved stroke' }, 'Discard all')),
       el('p', { class: 'hint' }, 'Only the water surface is painted: the level still needs a low bed under new water for boats.')));
   }
   if (!V.everything) box.append(section('Resize level',
@@ -1218,7 +1248,7 @@ function renderWorldTab() {
 
 /* New level from a model: the slot's road and scenery replaced by an .obj */
 const NL = { up: 'y', scale: 1, auto_collision: true, step_slopes: false, step_height: 1.5, blend: '',
-             remove_props: true, remove_water: true, clear_objects: true };
+             remove_props: true, remove_water: true, clear_objects: true, collision_obj: '', keep_objects: false };
 function newLevelSection() {
   const chk = (k, label, title) => {
     const c = el('input', { type: 'checkbox' }); c.checked = NL[k];
@@ -1247,18 +1277,52 @@ function newLevelSection() {
         NL.blend ? NL.blend.replace(/^.*[\\/]/, '') : 'Auto (the one the .mtl names, beside the .obj)'),
       el('button', { onclick: async () => { const r = await call('pick_blend'); if (r && r.path) { NL.blend = r.path; renderWorldTab(); } } }, 'Choose…'),
       NL.blend ? el('button', { onclick: () => { NL.blend = ''; renderWorldTab(); } }, 'Auto') : ''),
+    el('div', { class: 'small dim', style: 'margin-top:8px' }, 'Collision from a second .obj (optional)'),
+    el('div', { style: 'display:flex;align-items:center;gap:6px' },
+      el('span', { class: 'small', style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: NL.collision_obj || '' },
+        NL.collision_obj ? NL.collision_obj.replace(/^.*[\\/]/, '') : 'None (collision from the model itself)'),
+      el('button', { onclick: async () => { const r = await call('pick_obj'); if (r && r.path) { NL.collision_obj = r.path; renderWorldTab(); } } }, 'Choose…'),
+      NL.collision_obj ? el('button', { onclick: () => { NL.collision_obj = ''; renderWorldTab(); } }, 'None') : ''),
+    NL.collision_obj ? el('p', { class: 'hint' }, 'The model is only drawn; the collision .obj (same up axis and scale, exported from the same Blender scene) is the only solid surface. Its material names set the surface type (grass, dirt, metal…).') : '',
+    chk('keep_objects', 'Keep everything where it is (start, van, enemies, triggers)', 'Nothing in the objects list is moved or removed: use it when the model is built around the level’s existing layout.'),
+    NL.keep_objects ? '' : chk('clear_objects', 'Remove enemies, targets, pickups and effects', 'The start position and the weapons van are kept and moved onto the model.'),
     chk('remove_props', "Remove this level's props (trees, signs, lamps)"),
     chk('remove_water', "Remove this level's water"),
-    chk('clear_objects', 'Remove enemies, targets, pickups and effects', 'The start position and the weapons van are kept and moved onto the model.'),
     el('div', { class: 'row gap', style: 'margin-top:8px' },
-      el('button', { class: 'primary', onclick: newLevelFromObj }, 'Choose .obj and build…')),
-    el('p', { class: 'hint' }, 'Revert level (Objects tab) brings the shipped level back.'));
+      el('button', { class: 'primary', onclick: newLevelFromObj }, 'Choose .obj and build…'),
+      reimportButton()),
+    el('p', { class: 'hint' }, 'Reimport builds the level again from the same .obj (and collision .obj) after you change them in Blender: the start, spawns, water and props stay as they are. Revert level (Objects tab) brings the shipped level back.'));
+}
+let lastImport = { key: null, last: null };
+function reimportButton() {
+  const key = `${LV.data.code}:${LV.data.mp}`;
+  const b = el('button', { disabled: true, title: 'No model imported into this level yet' }, 'Reimport');
+  const fill = last => {
+    if (!last) return;
+    b.disabled = !last.exists;
+    b.title = last.exists ? `Build again from ${last.obj}` + (last.collision ? ` + ${last.collision}` : '') : `${last.obj} is not there any more`;
+    b.onclick = reimportObj;
+  };
+  if (lastImport.key === key) fill(lastImport.last);
+  else call('obj_import_info', LV.data.code, LV.data.mp).then(r => { lastImport = { key, last: r && r.last }; fill(lastImport.last); });
+  return b;
+}
+async function reimportObj() {
+  if (LV.dirty && !confirm('Discard unsaved changes to this level?')) return;
+  toast('Rebuilding the level from the model…');
+  const r = await call('level_reimport_obj', LV.data.code, LV.data.mp);
+  if (!r || r.error) return;
+  finishObjBuild(r, true);
 }
 async function newLevelFromObj() {
   if (LV.dirty && !confirm('Discard unsaved changes to this level?')) return;
   toast('Building the level… (reading textures out of a .blend can take a few minutes)');
-  const r = await call('level_new_obj', LV.data.code, LV.data.mp, { ...NL, blend: NL.blend || null });
+  const r = await call('level_new_obj', LV.data.code, LV.data.mp, { ...NL, blend: NL.blend || null, collision_obj: NL.collision_obj || null });
   if (!r || r.cancelled || r.error) return;
+  lastImport = { key: null, last: null };
+  finishObjBuild(r, NL.keep_objects);
+}
+async function finishObjBuild(r, kept) {
   const p = r.report;
   let msg = `New level: ${p.triangles.toLocaleString()} triangles, ${p.materials} materials, ${p.textures} textures`;
   if (p.blend) msg += ` (from ${p.blend})`;
@@ -1266,10 +1330,11 @@ async function newLevelFromObj() {
   if (p.slopes) msg += `, ${p.slopes} slopes`;
   if (p.props_removed) msg += `, ${p.props_removed} props removed`;
   if (p.objects_removed) msg += `, ${p.objects_removed} objects removed`;
-  toast(msg + '. The start was moved onto the model (move it in Objects if it landed somewhere awkward).');
+  if (p.collision_mesh) msg += `, collision from ${p.collision_mesh.file}`;
+  toast(msg + (kept ? '. Objects left where they were.' : '. The start was moved onto the model (move it in Objects if it landed somewhere awkward).'));
   if (p.blend_note) setTimeout(() => toast(p.blend_note, true), 2000);
   if (p.missing_textures && p.missing_textures.length)
-    setTimeout(() => toast(`Textures not found (drawn plain grey): ${p.missing_textures.join(', ')}`, true), 2800);
+    setTimeout(() => toast(`Textures not found (drawn plain grey): ${p.missing_textures.join(', ')}.` + (p.texture_hint ? ' ' + p.texture_hint : ''), true), 2800);
   if (r.warning) setTimeout(() => toast(r.warning, true), 5600);
   refreshState();
   const d = await call('level_load', LV.data.code, LV.data.mp);
@@ -1363,7 +1428,9 @@ window.V3D = {
   _switch(m) {
     cancelPlacing();
     if (V.selProp) selectProp(null);
+    if (V.pickMode === 'ai' && m !== 'ai') { V.ai.leave(); V.track.visible = V.show.track; }
     V.pickMode = m; V.gizmo && V.gizmo.detach(); clearSurfaceSel();
+    if (m === 'ai') { V.track.visible = false; V.ai.enter(LV.data.code); }
     if (m === 'props' && !V.show.props) { V.show.props = true; V.props.visible = true; }
     if (V.gizmo) { V.gizmo.setMode('translate'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true; }
     if (m === 'objects') V.dirtyMarkers = true;

@@ -372,6 +372,60 @@ def main():
         _r = api.player_car_set('PG1', 0, [None, 'Soldier', 'Sedan'])
         assert not _r.get('error') and not any('from KW2' in c for c in _r['copied']), _r
         assert set(_at.missing_sequences(api._p.read('PG1/PG1D.PCK'))) <= _seq0
+        # AI road graph: every level reads and writes back byte for byte, unedited saves
+        # are identical, segments the game program names cannot be deleted
+        from shstudio import aifile
+        _elf0 = api._p.read('SLUS_200.56', original=True)
+        for _c, _n in LEVELS:
+            _d = api._p.read(f'{_c}/{_c}.AI', original=True)
+            _ai = aifile.parse(_d)
+            assert aifile.write(_ai) == _d, _c
+            _rq = aifile.required_names(_elf0, _ai)
+            _cl = aifile.to_client(_ai, _rq)['segments']
+            assert aifile.from_client(_ai, _cl, _rq) == _d, _c
+            if _rq:
+                try:
+                    aifile.from_client(_ai, [s for s in _cl if s['name'] != _rq[0]], _rq)
+                    raise AssertionError(f'{_c}: a needed segment was deleted')
+                except ValueError:
+                    pass
+        _g = api.ai_lines('PG1')
+        assert len(_g['segments']) == 12 and 'ShTrackNode12' in _g['required']
+        _s = _g['segments'][1]
+        _s['lanes'][0]['points'] = [[p[0] + 3, p[1], p[2]] for p in _s['lanes'][0]['points']]
+        _s['changed'] = True
+        _g2 = api.ai_save('PG1', _g['segments'])
+        assert _g2['modded'] and abs(_g2['segments'][1]['lanes'][0]['points'][0][0] - _s['lanes'][0]['points'][0][0]) < 1e-3
+        _ai1 = api._p.read('PG1/PG1.AI')
+        api.ai_save('PG1', api.ai_lines('PG1')['segments'])              # unedited: unchanged
+        assert api._p.read('PG1/PG1.AI') == _ai1
+        # AI lines to Blender and back: unedited lines stay as they are; a line written as
+        # loose edges listed backwards keeps its direction; a new curve becomes a segment
+        import tempfile as _tf
+        _cur = aifile.parse(api._p.read('PG1/PG1.AI'))
+        _rq = aifile.required_names(_elf0, aifile.parse(api._p.read('PG1/PG1.AI', original=True)))
+        _segs, _rep = aifile.from_obj(aifile.to_obj(_cur), _cur, _rq)
+        assert not _rep['updated'] and not _rep['added'], _rep
+        _ln = aifile.parse_obj_lines(aifile.to_obj(_cur))
+        _P = [(x + 4, y, z) for x, y, z in _ln['ShTrackNode3']]
+        _txt = 'o ShTrackNode3.001\n' + ''.join(f'v {x} {z} {-y}\n' for x, y, z in _P) + \
+               ''.join(f'l {i + 1} {i + 2}\n' for i in reversed(range(len(_P) - 1)))
+        _e = _ln['ShTrackNode11'][-1]
+        _txt += 'o NewRoad\n' + ''.join(f'v {_e[0] + 2 * i} {_e[2]} {-_e[1]}\n' for i in range(40)) + \
+                'l ' + ' '.join(str(len(_P) + 1 + i) for i in range(40)) + '\n'
+        _segs, _rep = aifile.from_obj(_txt, _cur, _rq)
+        assert _rep['updated'] == ['ShTrackNode3'] and len(_rep['added']) == 1, _rep
+        _s3 = next(s for s in _segs if s['name'] == 'ShTrackNode3')['lanes'][0]['points']
+        assert abs(_s3[0][0] - (_P[0][0])) < 0.01 and abs(_s3[0][1] - _P[0][1]) < 0.01
+        assert aifile.parse(aifile.from_client(_cur, _segs, _rq))
+        # a material without a texture line takes the image named like it
+        from shstudio import objlevel as _ol
+        _td = _tf.mkdtemp()
+        __import__("PIL.Image").Image.new("RGB", (8, 8)).save(os.path.join(_td, "Grass.png"))
+        open(os.path.join(_td, 'm.mtl'), 'w').write('newmtl Grass.001\nKd 1 1 1\n')
+        open(os.path.join(_td, 'm.obj'), 'w').write('mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Grass.001\nf 1 2 3\n')
+        _o, _m, _imgs, _miss = _ol.read_files(os.path.join(_td, "m.obj"))
+        assert 'grass.png' in _imgs and not _miss
         # a 1.6.x/1.7.x table converts: legacy SWITCH bit -> spy car, then the vehicle
         assert playercar._legacy_stages(playercar.LEGACY_SWITCH) == (0 | 1 << 2 | 1 << 4)
         assert len(_blob) == debugmod.CAVE_SIZE and debugmod.CAVE <= _fr < _nc < debugmod.DATA

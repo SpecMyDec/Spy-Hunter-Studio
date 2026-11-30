@@ -461,6 +461,81 @@ class Api(MediaMixin):
         return r
 
     @safe
+    def ai_lines(self, code):
+        """The level's AI road graph for the 3D editor: segments (name, type, densities,
+        road width, next segments, lanes with their points), the names the game program
+        needs, and the free lines of the spline bank (shown, not edited)."""
+        from . import aifile
+        path = self._p.level_files(code, False)['ai']
+        if not path:
+            return {'error': f'{code} has no AI file'}
+        ai = aifile.parse(self._p.read(path))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)))
+        r = aifile.to_client(ai, req)
+        r['bank'] = [[[round(p[0], 1), round(p[1], 1), round(p[2], 1)] for p in pts]
+                     for name, pts in track.splines(ai['bank'])]
+        r['modded'] = self._p.is_modded(path)
+        return r
+
+    @safe
+    def ai_save(self, code, segments):
+        """Write the edited road graph (see aifile.from_client). Revert level puts the
+        original back."""
+        from . import aifile
+        path = self._p.level_files(code, False)['ai']
+        cur = aifile.parse(self._p.read(path))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)))
+        data = aifile.from_client(cur, segments, req)
+        if data == self._p.read(path, original=True):
+            self._p.revert(path)
+        else:
+            self._p.write(path, data)
+        r = self.ai_lines(code)
+        r['modded_files'] = self._p.modded_files()
+        return r
+
+    @safe
+    def ai_export_obj(self, code):
+        """The AI driving lines as an OBJ of polylines for Blender (aifile.to_obj)."""
+        import webview
+        from . import aifile
+        path = self._p.level_files(code, False)['ai']
+        r = self._file_dialog(webview.FileDialog.SAVE, save_filename=f'{code}_ai_lines.obj',
+                              file_types=('Wavefront OBJ (*.obj)',))
+        if not r:
+            return {'cancelled': True}
+        out = r if isinstance(r, str) else r[0]
+        ai = aifile.parse(self._p.read(path))
+        with open(out, 'w', encoding='utf-8', newline='\n') as f:
+            f.write(aifile.to_obj(ai))
+        return {'saved': out, 'lines': sum(len(s['lanes']) for s in ai['segments'])}
+
+    @safe
+    def ai_import_obj(self, code, replace=False, obj_path=None):
+        """Lines back from Blender (aifile.from_obj): matching names replace a segment's
+        line, new objects become new segments; points dropped onto the road. Saved at once."""
+        from . import aifile
+        if not obj_path:
+            import webview
+            r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Wavefront OBJ (*.obj)',))
+            if not r:
+                return {'cancelled': True}
+            obj_path = r if isinstance(r, str) else r[0]
+        with open(obj_path, encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        path = self._p.level_files(code, False)['ai']
+        cur = aifile.parse(self._p.read(path))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)))
+        ground = aifile.Ground(self._p.read(self._level_pck(code, False)))
+        segs, rep = aifile.from_obj(text, cur, req, ground, bool(replace))
+        if not rep['updated'] and not rep['added']:
+            return {'error': 'No lines found in that file (an OBJ with edges or polylines, one object per line)'}
+        r = self.ai_save(code, segs)
+        if isinstance(r, dict) and not r.get('error'):
+            r['report'] = rep
+        return r
+
+    @safe
     def level_size(self, code):
         """How big the level is now compared with the shipped one (1 = original), read
         from the length of its first AI driving line (the .AI file is always resized)."""
@@ -1013,8 +1088,37 @@ class Api(MediaMixin):
         # textures packed in a .blend (the .mtl then names files that do not exist): Blender
         # saves each material's image out of it
         mats = set(re.findall(r'^usemtl (.+?)\s*$', obj_text, re.M))
+        # first straight out of the .blend (no Blender needed): the one chosen, the one the
+        # .mtl names, or any beside the .obj
+        blend_direct = None
+        if missing and o.get('blend') is not False:
+            from PIL import Image
+            from . import blendfile
+            cands = ([o['blend']] if o.get('blend') else []) + blendfile.find_blends(obj_path, mtl_text)
+            for bp in dict.fromkeys(cands):
+                try:
+                    packed = blendfile.packed_images(bp)
+                except Exception:      # noqa: BLE001  (not a .blend we can read: Blender may)
+                    continue
+                got = 0
+                for nm in list(missing):
+                    data = packed.get(nm.lower())
+                    if data is None:
+                        continue
+                    try:
+                        images[nm.lower()] = Image.open(io.BytesIO(data)).convert('RGBA')
+                    except Exception:      # noqa: BLE001
+                        continue
+                    missing.remove(nm)
+                    got += 1
+                if got:
+                    blend_direct = (os.path.basename(bp), got)
+                if not missing:
+                    break
         blend = o.get('blend') or None
-        if not blend and missing and o.get('blend') is not False:   # False = do not look for one
+        if not missing:
+            blend = None                                       # nothing left for Blender to do
+        elif not blend and o.get('blend') is not False:          # False = do not look for one
             blend = objlevel.blend_of(obj_path, mtl_text)
         mat_images, blend_note = None, None
         if blend:
@@ -1042,8 +1146,16 @@ class Api(MediaMixin):
         if blend and mat_images is not None:
             rep['blend'] = os.path.basename(blend)
             rep['blend_textures'] = len({fn for fn, _im in mat_images.values()})
+        if blend_direct and 'blend' not in rep:
+            rep['blend'], rep['blend_textures'] = blend_direct
         if blend_note:
             rep['blend_note'] = blend_note
+        if missing and not rep.get('missing_textures'):
+            rep['missing_textures'] = list(missing)
+        if rep.get('missing_textures'):
+            rep['texture_hint'] = ('These images are not beside the model. If they are packed in the .blend, put the '
+                                   '.blend next to the .obj (or pick it under "Textures packed in a .blend"); otherwise '
+                                   'copy the image files next to the .obj.')
         done = [path]
         if o.get('remove_water', True):
             nd, rep['water_bodies'] = objlevel.clear_water(nd)
@@ -1061,9 +1173,12 @@ class Api(MediaMixin):
                 dd, rep['props_removed'] = objlevel.hide_props(self._p.read(f'{code}/{dname}'))
                 self._store_archive(f'{code}/{dname}', dd)
                 done.append(f'{code}/{dname}')
-        sx, sy, sz = objlevel.spawn_point(nd)
-        rep['start'] = [round(sx, 2), round(sy, 2), round(sz, 2)]
         files = self._p.level_files(code, mp)
+        if o.get('keep_objects'):
+            files = dict(files, objects=None)          # spawns, start and van stay where they are
+        else:
+            sx, sy, sz = objlevel.spawn_point(nd)
+            rep['start'] = [round(sx, 2), round(sy, 2), round(sz, 2)]
         if files['objects']:
             of = objtxt.parse(self._p.read_text(files['objects']))
             keep, removed = [], 0
@@ -1082,6 +1197,20 @@ class Api(MediaMixin):
             self._p.write(files['objects'], objtxt.write(of))
             done.append(files['objects'])
             rep['objects_removed'] = removed
+        # a separate collision mesh: the model's own triangles are left out of collision and
+        # the collision .obj (same up axis and scale) is the only solid surface
+        coll = o.get('collision_obj') or None
+        if coll:
+            cr = self.collision_import(code, mp, coll, True, 'z' if o.get('up') == 'z' else 'y', float(o.get('scale') or 1.0))
+            if isinstance(cr, dict) and cr.get('error'):
+                return cr
+            rep['collision_mesh'] = {'file': os.path.basename(coll), 'triangles': cr['report'].get('triangles')}
+            nd = self._p.read(path)
+        # remembered for Reimport (the same files and settings, nothing else moved)
+        ims = dict(self._p.settings.get('obj_imports') or {})
+        ims[f'{"MP" if mp else ""}{code}'] = {'obj': os.path.abspath(obj_path), 'collision': coll,
+                                              'opts': {k: v for k, v in o.items() if k not in ('collision_obj', 'keep_objects')}}
+        self._p.set('obj_imports', ims)
         self._cat = {}
         self._lib = None
         res = {'ok': True, 'report': rep, 'files': done, 'modded': self._p.modded_files()}
@@ -1089,6 +1218,37 @@ class Api(MediaMixin):
         if warn:
             res['warning'] = warn
         return res
+
+    @safe
+    def obj_import_info(self, code, mp=False):
+        """The model last imported into this level slot (for Reimport), or None."""
+        r = (self._p.settings.get('obj_imports') or {}).get(f'{"MP" if mp else ""}{code}')
+        if r:
+            r = dict(r, exists=os.path.isfile(r['obj']),
+                     collision_exists=bool(r.get('collision')) and os.path.isfile(r['collision']))
+        return {'last': r}
+
+    @safe
+    def level_reimport_obj(self, code, mp):
+        """Build the level again from the model last imported (after editing it): the same
+        files and settings; spawns, start, water and props stay as they are now."""
+        last = (self._p.settings.get('obj_imports') or {}).get(f'{"MP" if mp else ""}{code}')
+        if not last:
+            return {'error': 'No model has been imported into this level yet'}
+        if not os.path.isfile(last['obj']):
+            return {'error': f'{last["obj"]} is not there any more'}
+        o = dict(last.get('opts') or {}, keep_objects=True, remove_props=False, remove_water=False,
+                 collision_obj=last.get('collision') if last.get('collision') and os.path.isfile(last['collision']) else None)
+        return self.build_level_obj(code, mp, last['obj'], o)
+
+    @safe
+    def pick_obj(self):
+        """Choose an .obj (e.g. a collision mesh for a new level)."""
+        import webview
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Wavefront OBJ (*.obj)',))
+        if not r:
+            return {'cancelled': True}
+        return {'path': r if isinstance(r, str) else r[0]}
 
     @safe
     def tex_archives(self):

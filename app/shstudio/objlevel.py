@@ -606,6 +606,22 @@ def read_files(obj_path):
             break
     images, missing = {}, []
     dirs = [mtl_dir] + ([folder] if folder != mtl_dir else [])
+    # a material without a texture line (Blender writes none for a packed image or one not
+    # wired straight to Base Color): an image named like the material, if there is one
+    named = parse_mtl(mtl_text)
+    extra = []
+    for mat in dict.fromkeys(re.findall(r'^usemtl (.+?)\s*$', obj_text, re.M)):
+        if named.get(mat):
+            continue
+        stem = re.sub(r'\.\d{3}$', '', mat)
+        for cand in dict.fromkeys([mat, stem, stem.replace(' ', '_')]):
+            p = next((q for ext in ('.png', '.jpg', '.jpeg', '.tga', '.bmp', '.tif', '.tiff')
+                      for q in [find_file(cand + ext, dirs)] if q), None)
+            if p:
+                extra.append(f'newmtl {mat}\nmap_Kd {p}')
+                break
+    if extra:
+        mtl_text = (mtl_text or '') + '\n' + '\n'.join(extra) + '\n'
     for tex in {t for t in parse_mtl(mtl_text).values() if t}:
         base = tex.replace(chr(92), '/').split('/')[-1]
         p = find_file(tex, dirs)
@@ -699,7 +715,15 @@ def find_blender(setting=None):
         mac = '/Applications/Blender.app/Contents/MacOS/Blender'
         if os.path.isfile(mac):
             return mac
-    return shutil.which('blender')
+    w = shutil.which('blender')
+    if w:
+        return w
+    if sys.platform.startswith('linux'):       # Snap and Flatpak installs (their launchers)
+        for c in ('/snap/bin/blender', '/var/lib/flatpak/exports/bin/org.blender.Blender',
+                  os.path.expanduser('~/.local/share/flatpak/exports/bin/org.blender.Blender')):
+            if os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+    return None
 
 
 def blend_of(obj_path, mtl_text):
