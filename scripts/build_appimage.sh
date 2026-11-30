@@ -21,7 +21,7 @@ cd app
   --add-data "web:web" \
   --add-binary "native/libshaudio.so:native" \
   --add-data "native/VGMSTREAM-COPYING.txt:native" \
-  --hidden-import shstudio.api \
+  --hidden-import shstudio.api --hidden-import imageio_ffmpeg \
   --hidden-import webview.platforms.qt --hidden-import qtpy \
   --hidden-import PyQt6.QtWebEngineWidgets --hidden-import PyQt6.QtWebEngineCore \
   --hidden-import PyQt6.QtWebChannel --hidden-import PyQt6.QtNetwork \

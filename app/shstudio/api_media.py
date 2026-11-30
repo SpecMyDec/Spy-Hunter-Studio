@@ -36,6 +36,9 @@ class _AudioServer:
 
             def do_GET(self):
                 u = urllib.parse.urlparse(self.path)
+                mv = re.fullmatch(r'/movie/([A-Za-z0-9_]+)\.mp4', u.path)
+                if mv and outer.movie_provider:
+                    return self._file(outer.movie_provider(mv.group(1)), 'video/mp4')
                 m = re.fullmatch(r'/sound/(\d+)\.wav', u.path)
                 if not m:
                     self.send_error(404)
@@ -70,6 +73,44 @@ class _AudioServer:
                 except (ConnectionError, OSError):
                     pass
 
+            def _file(self, path, ctype):
+                if not path or not os.path.isfile(path):
+                    self.send_error(404)
+                    return
+                size = os.path.getsize(path)
+                start, end = 0, size - 1
+                rng = self.headers.get('Range')
+                if rng:
+                    mm = re.match(r'bytes=(\d*)-(\d*)', rng)
+                    if mm:
+                        if mm.group(1):
+                            start = int(mm.group(1))
+                        if mm.group(2):
+                            end = min(int(mm.group(2)), end)
+                    self.send_response(206)
+                    self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+                else:
+                    self.send_response(200)
+                self.send_header('Content-Type', ctype)
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Content-Length', str(end - start + 1))
+                self.send_header('Access-Control-Allow-Origin', '*')
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                try:
+                    with open(path, 'rb') as f:
+                        f.seek(start)
+                        left = end - start + 1
+                        while left > 0:
+                            chunk = f.read(min(left, 1 << 20))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            left -= len(chunk)
+                except (ConnectionError, OSError):
+                    pass
+
+        self.movie_provider = None
         self.httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
@@ -573,6 +614,174 @@ class MediaMixin:
             return {'ok': True, 'modded': self._p.modded_files()}
         except Exception as ex:     # noqa: BLE001
             return {'error': str(ex)}
+
+    # ================================================================ movies (MOVIES/*.PSS)
+    MOVIE_INFO = {
+        'MBACK': ('Menu background', 'Loops behind the menus (an IPU movie: pictures only, no sound)'),
+        'M_LOGO': ('Midway logo', 'First at start-up'),
+        'PEILOGO': ('Paradigm logo', 'Second at start-up'),
+        'INTRO': ('Game intro', 'Third at start-up, before the title screen'),
+        'SPY_DEMO': ('Demo', 'Shown when the title screen is left alone'),
+        'SPY_PG1': ('Proving Grounds 1 briefing', 'Before mission 1'),
+        'SPY_PG2': ('Proving Grounds 2 briefing', 'Before mission 2'),
+        'SPY_GE1': ('Germany 1 briefing', 'Mission intro'), 'SPY_GE2': ('Germany 2 briefing', 'Mission intro'),
+        'SPY_FR1': ('France 1 briefing', 'Mission intro'), 'SPY_FR2': ('France 2 briefing', 'Mission intro'),
+        'SPY_KW1': ('Key West 1 briefing', 'Mission intro'), 'SPY_KW2': ('Key West 2 briefing', 'Mission intro'),
+        'SPY_VE1': ('Venice 1 briefing', 'Mission intro'), 'SPY_VE2': ('Venice 2 briefing', 'Mission intro'),
+        'SPY_PA1': ('Panama 1 briefing', 'Mission intro'), 'SPY_PA2': ('Panama 2 briefing', 'Mission intro'),
+        'SPY_ENG': ('England briefing', 'Mission intro'),
+        'SPY_ME1': ('Middle East briefing', 'Mission intro'), 'SPY_ME2': ('Middle East ending', 'After the last mission'),
+        'SPY_ME2B': ('Middle East ending (other)', 'After the last mission'),
+        'SPY_CRE': ('Credits', 'End credits'),
+        'MID_LV1': ('Midway extra', 'Extras'),
+        'ANIMATIC': ('Animatic', 'Extras'), 'CONCEPT': ('Concept art', 'Extras'), 'MAKING': ('Making of', 'Extras'),
+        'SAL_SH': ('Saliva: Spy Hunter theme', 'Extras (music video)'), 'SAL_YD': ('Saliva: Your Disease', 'Extras (music video)'),
+    }
+
+    def _ffmpeg(self):
+        from . import pss
+        f = pss.find_ffmpeg(self._p.settings.get('ffmpeg'))
+        if not f:
+            raise ValueError('ffmpeg was not found (it comes with the Studio; or install it and set it in Settings)')
+        return f
+
+    def movies_list(self):
+        """The disc's movies: name, label, when it plays, size now and on the disc."""
+        order = {k: i for i, k in enumerate(self.MOVIE_INFO)}          # play order
+        names = sorted((n for n in self._p.list_dir('MOVIES') if n.upper().endswith(('.PSS', '.IPU'))),
+                       key=lambda n: (order.get(n[:-4].upper(), 999), n))
+        out = []
+        for n in names:
+            stem = n[:-4].upper()
+            label, when = self.MOVIE_INFO.get(stem, (stem, ''))
+            path = f'MOVIES/{n}'
+            mp = self._p.mod_path(path)
+            ent = self._p.iso().get(path)
+            orig = ent.size if ent else 0
+            size = os.path.getsize(mp) if os.path.isfile(mp) else orig
+            out.append({'name': stem, 'path': path, 'label': label, 'when': when, 'size': size,
+                        'orig_size': orig, 'modded': os.path.isfile(mp), 'kind': n[-3:].lower()})
+        return {'items': out, 'port': self._audio_server().port, 'ffmpeg': bool(self._safe_ffmpeg())}
+
+    def _safe_ffmpeg(self):
+        try:
+            return self._ffmpeg()
+        except Exception:      # noqa: BLE001
+            return None
+
+    def _movie_path(self, name):
+        for ext in ('PSS', 'IPU'):
+            if f'{name}.{ext}' in self._p.list_dir('MOVIES'):
+                return f'MOVIES/{name}.{ext}'
+        return f'MOVIES/{name}.PSS'
+
+    IPU_FPS = 30          # the menu plays MBACK.IPU at 30 frames a second (measured in PCSX2)
+
+    def movie_info(self, name):
+        from . import ipu, pss
+        path = self._movie_path(name)
+        d = self._p.read(path)
+        if path.endswith('.IPU'):
+            r = ipu.info(d)
+            r['seconds'] = round(r['frames'] / self.IPU_FPS, 2)
+            return r
+        return pss.info(d)
+
+    def _movie_mp4(self, name, out=None):
+        """The movie (as it is now) converted to MP4 for viewing: cached by its size and
+        time; `out` = also/instead write it there."""
+        import subprocess
+        import tempfile
+        from . import pss
+        path = self._movie_path(name)
+        mp = self._p.mod_path(path)
+        stamp = f'{os.path.getsize(mp)}_{int(os.path.getmtime(mp))}' if os.path.isfile(mp) else 'orig'
+        cache = os.path.join(tempfile.gettempdir(), 'shs_movies')
+        os.makedirs(cache, exist_ok=True)
+        dst = out or os.path.join(cache, f'{name}_{stamp}.mp4')
+        if out is None and os.path.isfile(dst):
+            return dst
+        d = self._p.read(path)
+        tmp = tempfile.mkdtemp(prefix='shs_mv_')
+        try:
+            is_ipu = path.endswith('.IPU')
+            src = os.path.join(tmp, 'm.ipu' if is_ipu else 'm.pss')
+            with open(src, 'wb') as f:
+                f.write(d)
+            pcm, rate = (b'', 0) if is_ipu else pss.audio_pcm(d)
+            raw = os.path.join(tmp, 'a.raw')
+            with open(raw, 'wb') as f:
+                f.write(pcm)
+            ff = self._ffmpeg()
+            cmd = [ff, '-y', '-hide_banner', '-loglevel', 'error'] + (['-f', 'ipu'] if is_ipu else []) + ['-i', src]
+            if is_ipu:                                   # the reader assumes 25 frames a second
+                cmd += ['-vf', f'setpts=N/{self.IPU_FPS}/TB', '-r', str(self.IPU_FPS)]
+            if pcm:
+                cmd += ['-f', 's16le', '-ar', str(rate), '-ac', '2', '-i', raw, '-map', '0:v', '-map', '1:a', '-c:a', 'aac', '-b:a', '192k']
+            cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-shortest', dst]
+            r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000 if os.name == 'nt' else 0)
+            if r.returncode:
+                raise ValueError('ffmpeg: ' + (r.stderr.strip().splitlines() or ['failed'])[-1])
+            return dst
+        finally:
+            import shutil
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def movie_preview(self, name):
+        """Prepare the MP4 preview; -> the URL the page plays."""
+        try:
+            self._movie_mp4(name)
+        except Exception as ex:     # noqa: BLE001
+            return {'error': str(ex)}
+        srv = self._audio_server()
+        if srv.movie_provider is None:
+            srv.movie_provider = lambda n: self._movie_mp4(n)
+        return {'url': f'http://127.0.0.1:{srv.port}/movie/{name}.mp4?t={os.urandom(3).hex()}'}
+
+    def movie_export(self, name):
+        import webview
+        r = self._file_dialog(webview.FileDialog.SAVE, save_filename=f'{name}.mp4', file_types=('MP4 video (*.mp4)',))
+        if not r:
+            return {'cancelled': True}
+        out = r if isinstance(r, str) else r[0]
+        try:
+            self._movie_mp4(name, out=out)
+        except Exception as ex:     # noqa: BLE001
+            return {'error': str(ex)}
+        return {'saved': out}
+
+    def movie_replace(self, name, keep_audio=False, kbps=4500, file=None):
+        """Replace a movie with any video file (pss.encode): scaled to fit 640 x 480 with
+        black bars, 30 fps, MPEG-2; its own sound, or the old movie's (keep_audio)."""
+        from . import pss
+        if not file:
+            import webview
+            r = self._file_dialog(webview.FileDialog.OPEN, file_types=(
+                'Videos (*.mp4;*.mkv;*.mov;*.avi;*.webm;*.m4v;*.mpg;*.mpeg;*.wmv;*.gif)', 'All files (*.*)'))
+            if not r:
+                return {'cancelled': True}
+            file = r if isinstance(r, str) else r[0]
+        path = self._movie_path(name)
+        try:
+            if path.endswith('.IPU'):
+                from . import ipu
+                o = ipu.info(self._p.read(path, original=True))
+                q = {3000: 6, 4500: 4, 6000: 3, 8000: 2}.get(int(kbps), 4)      # quality -> quantiser
+                data = ipu.encode(file, self._ffmpeg(), o['width'], o['height'], fps=self.IPU_FPS, q=q)
+                inf = ipu.info(data)
+                inf['seconds'] = round(inf['frames'] / self.IPU_FPS, 2)
+            else:
+                keep = pss.audio_pcm(self._p.read(path, original=True)) if keep_audio else None
+                data = pss.encode(file, self._ffmpeg(), int(kbps), keep_audio=keep)
+                inf = pss.info(data)
+        except Exception as ex:     # noqa: BLE001
+            return {'error': str(ex)}
+        self._p.write(path, data)
+        return {'ok': True, 'info': inf, 'modded': self._p.modded_files()}
+
+    def movie_revert(self, name):
+        self._p.revert(self._movie_path(name))
+        return {'ok': True, 'modded': self._p.modded_files()}
 
     # ================================================================ full-screen images
     def screens_list(self):

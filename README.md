@@ -29,12 +29,13 @@ On first start, point it at your Spy Hunter (USA) ISO on the Home page. No game 
 | **Models & Animations** | Every model in a 3D viewer with textures and wheels, with the animations that drive it (spy car to boat/bike, guns, rockets, weapons-van ramp...); one level or all levels at once, Up/Down to step through the animations. **Export** a model with its textures and one or all of its animations as `.glb` (opens in Blender), or every animated model of every level at once. |
 | **Textures** | Browse the textures of one archive or of the whole game, export PNG (one or all), replace from PNG (one or a folder). |
 | **Audio** | All 359 sounds: music, voice and effects. Play, export WAV, replace from any WAV (converted to the sound's own format). |
+| **Movies** | Every cutscene on the disc (logos, intro, mission briefings, ending, credits, extras) and the looping menu background: watch, export as MP4, replace from any video file (fitted to the PS2's 640x480 with black bars, 30 fps, 48 kHz stereo; the menu background as Sony's IPU format), revert. ffmpeg comes with the Studio. |
 | **Screens** | The 9 full-screen pictures (loading, title and legal screens): export PNG, replace from any picture. |
 | **Mission Text** | Titles, briefings and objectives of the 14 missions in all 5 languages, plus a search of the other texts in the program. |
 | **Hit Points** | Hit points of all 69 vehicle and character types, targets and planes. |
 | **Weapon Damage** | The enemy-class x weapon damage table. |
 | **Target Types** | Model, destructibility, explosion, animation and sound of every target. |
-| **Build & Play** | Writes the modded ISO and starts it in PCSX2. Optional **debug mod** in the built disc, on the d-pad in game: Up no-clip, Down free camera, Left freeze time (the world and mission clock stop, your car and camera keep going), Right freeze camera, R3 uncapped framerate, L3 double draw distance (with the sky dome doubled to match); each toggle shows an alert at the top right. |
+| **Build & Play** | Writes the modded ISO and starts it in PCSX2. Optional **debug mod** in the built disc, on the d-pad in game: Up no-clip, Down free camera, Left freeze time (the world and mission clock stop, your car and camera keep going), Right freeze camera, R3 uncapped framerate, hold R3 + d-pad Up double draw distance (with the sky dome doubled to match); each toggle shows an alert at the top right. |
 
 ## Running from source
 

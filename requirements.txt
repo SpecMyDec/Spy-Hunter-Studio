@@ -2,3 +2,4 @@ pywebview==6.2.1
 numpy==2.5.5
 pillow==13.0.0
 pyinstaller==6.21.0
+imageio-ffmpeg==0.8.2

@@ -426,6 +426,81 @@ def main():
         open(os.path.join(_td, 'm.obj'), 'w').write('mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Grass.001\nf 1 2 3\n')
         _o, _m, _imgs, _miss = _ol.read_files(os.path.join(_td, "m.obj"))
         assert 'grass.png' in _imgs and not _miss
+        # movies: a shipped PSS remuxed from its own streams keeps its pictures, sound and
+        # the 16 KB pack layout; with ffmpeg, a generated clip encodes to a playable PSS
+        from shstudio import pss as _pss
+        _mv = api._p.read('MOVIES/SPY_PG1.PSS', original=True)
+        _pk = _pss.packets(_mv)
+        _es = b''.join(p for s, p, t in _pk if s == 0xe0)
+        _pcm, _rate = _pss.audio_pcm(_mv)
+        _re = _pss.mux(_es, _pcm, _rate)
+        assert len(_re) % _pss.PACK == 4 and _re.endswith(b'\0\0\1\xb9')
+        _i0, _i1 = _pss.info(_mv), _pss.info(_re)
+        assert _i1['frames'] == _i0['frames'] and _i1['audio'] == _i0['audio'] and _pss.audio_pcm(_re)[0][:len(_pcm)] == _pcm
+        assert [t[1] for t in _pss.picture_times(_es)][:4] == [5919, 14919, 8919, 11919]   # as Sony's tools time them
+        _ff = _pss.find_ffmpeg()
+        if _ff:
+            import subprocess as _sp
+            _clip = os.path.join(_td, 'clip.mp4')
+            _sp.run([_ff, '-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc=size=320x240:rate=25', '-f', 'lavfi',
+                     '-i', 'sine=frequency=440:sample_rate=44100', '-t', '2', '-pix_fmt', 'yuv420p', _clip], check=True)
+            _new = _pss.info(_pss.encode(_clip, _ff))
+            assert _new['width'] == 640 and _new['height'] == 480 and _new['rate_code'] == 5 and _new['frames'] == 60, _new
+            assert _new['audio']['rate'] == 48000 and abs(_new['audio_bytes'] - 2 * 48000 * 4) < 20000, _new
+            # the menu background (IPU): our frames decode (FFmpeg's ipu decoder) close to the source
+            from shstudio import ipu as _ipu
+            assert _ipu.info(api._p.read('MOVIES/MBACK.IPU', original=True))['flags'] == _ipu.FLAGS
+            _ib = _ipu.encode(_clip, _ff, 320, 240, fps=10, q=4)
+            _ip = os.path.join(_td, 't.ipu')
+            open(_ip, 'wb').write(_ib)
+            _dec = _sp.run([_ff, '-loglevel', 'quiet', '-f', 'ipu', '-i', _ip, '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                           capture_output=True).stdout
+            _src = _sp.run([_ff, '-loglevel', 'quiet', '-i', _clip, '-vf', 'fps=10', '-s', '320x240', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                           capture_output=True).stdout
+            _a = np.frombuffer(_dec, np.uint8).reshape(-1, 240, 320).astype(float)
+            _b = np.frombuffer(_src, np.uint8).reshape(-1, 240, 320).astype(float)
+            assert len(_a) == _ipu.info(_ib)['frames'] == 20, (len(_a), _ipu.info(_ib))
+            assert max(np.abs(_a[i] - _b[i]).mean() for i in range(len(_a))) < 3
+        # copied models come after the models they name: the 18-wheeler in Panama 2 after
+        # PAN2's own boat_piece.vk (it used to be put in front: no load)
+        from shstudio import vkstream as _vs, tables as _tb
+        _bn = lambda p: (p.path or '').split('/')[-1].lower()
+        api._ensure_ai_types('PAN2', False, {'NPC_18_Wheeler'})
+        _ord = [_bn(p) for p in _vs.split(api._p.read('PAN2/PAN2D.PCK'))[0]]
+        assert _ord.index('18_wheeler.vk') > _ord.index('boat_piece.vk'), (_ord.index('18_wheeler.vk'), _ord.index('boat_piece.vk'))
+        # a library prop brings its debris model (<name>_pieces.vk), read before it
+        _M = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [65.9, 90.0, 0.5, 1]]
+        assert not api.prop_add('PG1', False, 'GE1', 'ger_lamp_post.vk', _M, False).get('error')
+        _ord = [_bn(p) for p in _vs.split(api._p.read('PG1/PG1D.PCK'))[0]]
+        assert 'ger_lamp_post_pieces.vk' in _ord and _ord.index('ger_lamp_post_pieces.vk') < _ord.index('ger_lamp_post.vk')
+        # traffic rows the tool added follow what is placed (a deleted vehicle's pool goes)
+        _d = api.level_load('KW1')
+        _np = _d['files']['npc']
+        _x = next(f[1] for b in _d['blocks'] if b['kind'] == 'StartPos' for f in b['fields'] if f[0] == 'XYZ')
+        _tr = {'kind': 'AI', 'index': -1, 'fields': [['Type', 'NPC_18_Wheeler'], ['XYZ', _x], ['HPR', '0 0 0'], ['Speed', '20'], ['Enabled', '1']]}
+        api.level_save('KW1', False, _d['blocks'] + [_tr], _d['npc'])
+        assert any(r['type'] == 'NPC_18_Wheeler' for r in _tb.parse_npc(api._p.read_text(_np)))
+        _d = api.level_load('KW1')
+        api.level_save('KW1', False, [b for b in _d['blocks'] if ['Type', 'NPC_18_Wheeler'] not in b['fields']], _d['npc'])
+        assert not any(r['type'] == 'NPC_18_Wheeler' for r in _tb.parse_npc(api._p.read_text(_np)))
+        # objects are written in the order the game reads them: a target's Objective before
+        # Enabled, its TrigXYZ after (every shipped block already is)
+        from shstudio import objtxt as _ot
+        _f = _ot.game_order('Target', [['Type', 'X'], ['XYZ', '1 2 3'], ['TrigXYZ', '4 5 6'], ['Enabled', '1'],
+                                       ['HPR', '0 0 0'], ['Objective', '7']])
+        assert [k for k, v in _f] == ['Type', 'XYZ', 'HPR', 'Objective', 'Enabled', 'TrigXYZ'], _f
+        for _of in ('PG1/OBJECTS.TXT', 'GE1/OBJECTS.TXT', 'EN2/OBJECTS2.TXT'):
+            for _b in _ot.parse(api._p.read_text(_of, original=True)).blocks:
+                assert _ot.game_order(_b.kind, _b.fields) == _b.fields, (_of, _b.kind, _b.fields)
+        # textures the game keeps in many archives are found everywhere (the Interceptor's in
+        # MENU.PCK and every level that uses it; a sky in both archives of its levels)
+        _items = api.tex_list('GE1/GE1.PCK')['items']
+        _c = api.tex_copies('GE1/GE1.PCK', next(x['i'] for x in _items if x['name'].lower() == 'interceptor_all.rgb'))
+        assert len(_c['copies']) >= 13 and any(x['arc'] == 'DATA/MENU.PCK' for x in _c['copies']), _c
+        # snapping onto an AI line: on the line, facing along it
+        _s = api.ai_snap('PG1', 70, 120, 0)
+        assert _s['segment'].startswith('ShTrackNode') and _s['distance'] > 0
+        assert api.ai_snap('PG1', *_s['xyz'])['distance'] < 0.01
         # a 1.6.x/1.7.x table converts: legacy SWITCH bit -> spy car, then the vehicle
         assert playercar._legacy_stages(playercar.LEGACY_SWITCH) == (0 | 1 << 2 | 1 << 4)
         assert len(_blob) == debugmod.CAVE_SIZE and debugmod.CAVE <= _fr < _nc < debugmod.DATA

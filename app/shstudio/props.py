@@ -271,15 +271,48 @@ def level_dirs(d):
     return None, None
 
 
-def import_model(dst_d, dst_t, src_d, src_t, model_name):
+def import_model(dst_d, dst_t, src_d, src_t, model_name, _orig=None):
     """Copy a model from another level so it looks native to this one: the model
     object gets this level's model folder as its path, its texture nodes become
     '../textures/<file>' and the textures are added to this level's XX.PCK with
     this level's texture folder (the engine finds models and textures through the
     level's folders; foreign paths crash the level load - tested in PCSX2).
-    Returns (new D.PCK bytes, new XX.PCK bytes)."""
+    What the model names and this level lacks comes along: its debris model
+    (<name>_pieces.vk: 297 library models have one), animations and texture sequences,
+    each read before the model (the game looks names up as it reads; without them the
+    level stopped loading halfway). Returns (new D.PCK bytes, new XX.PCK bytes)."""
+    import re
+    from . import aitypes
     if model_name in models.models_in(dst_d):
         return dst_d, dst_t
+    orig = dst_d if _orig is None else _orig
+
+    def base(x):
+        return (x or '').replace(chr(92), '/').split('/')[-1].lower()
+    sp0 = vkstream.split(src_d)[0]
+    bodyp = next((q for q in sp0 if q.cls == 'vkModel' and base(q.path) == model_name.lower()), None)
+    seqs = []
+    if bodyp is not None:
+        names = {base(m.group(1).decode('latin1')) for m in re.finditer(rb'([A-Za-z0-9_./\\-]+\.(?:vk|vkanim))\x00', bodyp.body)}
+        smodels = {k.lower(): k for k in models.models_in(src_d)}
+        for n in sorted(names - {model_name.lower()}):
+            have = {k.lower() for k in models.models_in(dst_d)} | {base(q.path) for q in vkstream.split(dst_d)[0]}
+            if n in have:
+                continue
+            if n.endswith('.vk') and n in smodels:
+                dst_d, dst_t = import_model(dst_d, dst_t, src_d, src_t, smodels[n], orig)
+            elif n.endswith('.vkanim'):
+                ap = next((q for q in sp0 if base(q.path) == n), None)
+                if ap is not None:
+                    dp0, tail0 = vkstream.split(dst_d)
+                    ex0 = {o.start for k, o in models.models_in(dst_d).items() if k.lower().endswith('_ext.vk')}
+                    fe = next((i for i, o in enumerate(vk.objects(dst_d)) if o.start in ex0), len(dp0))
+                    q0 = vkstream.Piece()
+                    q0.cls, q0.name, q0.body, q0.path, q0.data_off = ap.cls, ap.name, ap.body, ap.path, ap.data_off
+                    dp0.insert(fe, q0)
+                    dst_d = vkstream.join(dp0, tail0)
+        seqs = [m.group(1).decode('latin1') for m in aitypes.NAMES.finditer(bodyp.body)
+                if m.group(1).lower().endswith(b'.vkts')]
     mdir, tdir = level_dirs(dst_d)
     if not mdir:
         raise ValueError('this level has no prop lists to learn its folders from')
@@ -295,7 +328,7 @@ def import_model(dst_d, dst_t, src_d, src_t, model_name):
             mapping[nd.name] = '../textures/' + nd.name.replace(chr(92), '/').split('/')[-1]
     # model piece
     sp, _ = vkstream.split(src_d)
-    piece = next(p for p, o in zip(sp, vk.objects(src_d)) if o.start == ob.start)
+    piece = next(q for q, o in zip(sp, vk.objects(src_d)) if o.start == ob.start)
     q = vkstream.Piece()
     q.cls, q.name, q.data_off = piece.cls, piece.name, piece.data_off
     q.body = _rename_tex_nodes(piece.body, mapping)
@@ -308,25 +341,29 @@ def import_model(dst_d, dst_t, src_d, src_t, model_name):
     # textures into XX.PCK (after the last texture, as model textures are), renamed
     tp, ttail = vkstream.split(dst_t)
     have = vkstream.texture_names(tp)
-    srcp = {p.name.replace(chr(92), '/').split('/')[-1].lower(): p for p in vkstream.split(src_t)[0] if p.cls == 'vkDMATexture'}
-    last = max(i for i, p in enumerate(tp) if p.cls == 'vkDMATexture')
+    srcp = {x.name.replace(chr(92), '/').split('/')[-1].lower(): x for x in vkstream.split(src_t)[0] if x.cls == 'vkDMATexture'}
+    last = max(i for i, x in enumerate(tp) if x.cls == 'vkDMATexture')
     for t in texs:
         k = t.lower()
         if k in have:
             continue
         if k not in srcp:
             raise KeyError(f'texture {t} not found in the source level')
-        p = srcp[k]
+        sx = srcp[k]
         nq = vkstream.Piece()
-        nq.cls, nq.data_off = p.cls, p.data_off
+        nq.cls, nq.data_off = sx.cls, sx.data_off
         # the object's own name sits in its header: rewrite it there too
         new_name = '../textures/' + t
-        nq.body = _rename_object_name(p.body, p.name, new_name)
+        nq.body = _rename_object_name(sx.body, sx.name, new_name)
         nq.name = new_name
         nq.path = tdir + t
         last += 1
         tp.insert(last, nq)
-    return new_d, vkstream.join(tp, ttail)
+    new_t = vkstream.join(tp, ttail)
+    if seqs:                       # its texture sequences (in front of it, with their frames)
+        new_d, new_t, _got = aitypes.add_sequences(new_d, new_t, src_d, src_t, seqs)
+    new_d, _moved = aitypes.fix_order(new_d, orig)    # every copy after what it names
+    return new_d, new_t
 
 
 def _rename_object_name(body, old, new):

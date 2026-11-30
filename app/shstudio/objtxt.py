@@ -17,8 +17,62 @@ import re
 
 HDR = re.compile(r'^\s*(\w+)\s+(-?\d+)\s*\{\s*$')
 
-# multi-word keys used by the game
-MULTI = ('Attack Distance',)
+# multi-word keys used by the game (longest first where one starts another)
+MULTI = ('Attack Minimum Distance', 'Attack Proximity', 'Attack Distance', 'Obsolete Distance',
+         'Trig Delay', 'Trig Radius')
+
+# The game reads a block's lines in a FIXED ORDER (ShLoadLevel::parse<Kind>): each step
+# reads the next line and checks it is the field it expects; optional fields may be
+# missing; 'Enabled' is required and an object is dropped when the line in its place is
+# something else (an Objective after it, a TrigXYZ before it...); the trigger lines come
+# after 'Enabled'. Per kind: the fields before 'Enabled' in order, then those after it.
+ORDER = {
+    'AI': (['Type', 'XYZ', 'HPR', 'Speed', 'Attack Proximity', 'Attack Distance', 'Attack Minimum Distance',
+            'Obsolete Distance', 'Formation', 'Objective'], ['BreakOffTrigXYZ', 'TrigXYZ', 'Trig Delay', 'Trig Radius']),
+    'Plane': (['Type', 'XYZ', 'Objective'], ['TrigXYZ', 'Trig Delay', 'Trig Radius']),
+    'Target': (['Type', 'XYZ', 'HPR', 'SplineNumber', 'Speed', 'Regen', 'Objective'], ['TrigXYZ']),
+    'Waypoint': (['LeftXYZ', 'RightXYZ', 'Objective', 'Height'], []),
+    'Reverb': (['LeftXYZ', 'RightXYZ', 'Type', 'Depth'], []),
+    'Voice': (['LeftXYZ', 'RightXYZ', 'Type'], []),
+    'Animation': (['Model', 'AnimName', 'Duration', 'Direction'], ['TrigXYZ']),
+    'Weapon': (['Type', 'XYZ', 'HPR', 'Vel', 'Timeout', 'Objective'], ['TrigXYZ']),
+    'Pfx': (['Type', 'XYZ', 'HPR', 'Scale', 'Objective'], ['TrigXYZ']),
+    'Sound': (['Type', 'Name', 'Volume', 'Pitch', 'Distance', 'Falloff', 'XYZ', 'EXYZ', 'Direction', 'Angle',
+               'AngleFalloff'], ['TrigXYZ']),
+    'Splash': (['XYZ', 'Radius', 'Depth', 'Delay'], ['TrigXYZ']),
+    'VanDrop': (['XYZ', 'Last'], []),
+    'SatCom': (['XYZ', 'HPR', 'Objective'], []),
+    'StartPos': (['XYZ', 'HPR'], []),
+}
+_TRIG_FOLLOW = ('Trig Delay', 'Trig Radius')
+
+
+def game_order(kind, fields):
+    """The block's fields in the order the game reads them (see ORDER). Fields before
+    'Enabled' are sorted into place; the trigger lines keep their own order after it, a
+    Trig Delay / Trig Radius staying with the TrigXYZ before it. Unknown kinds and
+    blocks without 'Enabled' are returned as they are."""
+    if kind not in ORDER or not any(f[0] == 'Enabled' for f in fields):
+        return [list(f) for f in fields]
+    before, after = ORDER[kind]
+    rank = {k: i for i, k in enumerate(before)}
+    head = sorted([list(f) for f in fields if f[0] in rank], key=lambda f: rank[f[0]])
+    en = [list(f) for f in fields if f[0] == 'Enabled'][-1:]
+    tail = [list(f) for f in fields if f[0] in after]
+    other = [list(f) for f in fields if f[0] not in rank and f[0] not in after and f[0] != 'Enabled']
+    # a Trig Delay / Radius belongs to the TrigXYZ before it: one written before any
+    # TrigXYZ goes after the first
+    out_tail, pending = [], []
+    for f in tail:
+        if f[0] in _TRIG_FOLLOW and not any(g[0] == 'TrigXYZ' for g in out_tail):
+            pending.append(f)
+        else:
+            out_tail.append(f)
+            if f[0] == 'TrigXYZ' and pending:
+                out_tail += pending
+                pending = []
+    out_tail += pending
+    return head + other + en + out_tail
 
 
 class Block:

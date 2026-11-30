@@ -170,6 +170,11 @@ class Api(MediaMixin):
         text = self._p.read_text(files['objects'])
         of = objtxt.parse(text)
         newb = [objtxt.Block.from_dict(o) for o in blocks]
+        # every object's lines in the order the game reads them (objtxt.ORDER): it drops an
+        # object whose 'Enabled' is not where it expects it (a target's Objective after
+        # Enabled, a TrigXYZ before it...)
+        for b in newb:
+            b.fields = objtxt.game_order(b.kind, b.fields)
         # keep the original indices (the game ships with gaps, e.g. EN2 has no AI 1);
         # only a clash gets the next free number of that kind
         top, seen = {}, set()
@@ -238,15 +243,50 @@ class Api(MediaMixin):
             npath = f'{code}/{"MP" if mp else ""}NPC.TXT'
         text = self._p.read_text(npath) if npath in [f'{code}/{n}' for n in self._p.list_dir(code)] else ''
         rows = tables.parse_npc(text) if text else []
+        # rows this tool added earlier follow what is placed now: fewer placed = a smaller
+        # pool, none placed = the row goes (a deleted 18-wheeler's pool of 3 was still built
+        # at load, and Panama 2 then ran out of memory and never finished loading)
+        # Only rows the tool added itself (remembered in the settings, with the count it
+        # set) are adjusted; rows typed on the Traffic tab, or auto rows changed there by
+        # hand, are the user's and stay as they are.
+        allauto = dict(self._p.settings.get('npc_auto') or {})
+        auto = dict(allauto.get(npath) or {})
+        trimmed = []
+        for r in rows:
+            t = r['type']
+            if t not in auto or t in shipped:
+                trimmed.append(r)
+            elif int(r['count']) != int(auto[t]):
+                auto.pop(t)                        # changed by hand: the user's now
+                trimmed.append(r)
+            elif placed.get(t):
+                n = min(3, placed[t])
+                auto[t] = n
+                trimmed.append(dict(r, count=n))
+            else:
+                auto.pop(t)                        # no longer placed: its pool goes
+        changed = [(r['type'], r['count']) for r in trimmed] != [(r['type'], r['count']) for r in rows]
+        rows = trimmed
         listed = {r['type'] for r in rows}
         need = sorted(t for t in placed if t not in listed and t not in shipped)
-        if not need:
+
+        def remember():
+            if auto:
+                allauto[npath] = auto
+            else:
+                allauto.pop(npath, None)
+            if allauto != (self._p.settings.get('npc_auto') or {}):
+                self._p.set('npc_auto', allauto)
+        if not need and not changed:
+            remember()
             return []
         added = []
         for t in need:
             n = min(3, placed[t])
             rows.append({'category': 'civilian' if t.startswith('NPC_') else 'enemy', 'type': t, 'count': n})
             added.append([t, n])
+            auto[t] = n
+        remember()
         if text:
             out = tables.write_npc(text, rows)
         else:
@@ -309,6 +349,39 @@ class Api(MediaMixin):
                     if cop:
                         done.append([t, src])
                     break
+        # repair: copied models ahead of a model they name (an 18-wheeler copied into PAN2 by
+        # 1.11 or older sat in front of PAN2's own boat_piece.vk: no load)
+        # repair: a copied model naming a model the level lacks (a library prop added by 1.11
+        # or older came without its <name>_pieces.vk debris: the level stopped loading halfway)
+        from . import props as _props, vkstream
+        shipped_paths = {(p.cls, p.path) for p in vkstream.split(shipped_d)[0]}
+        for _round in range(4):
+            pcs_now = vkstream.split(nd)[0]
+            have_now = {(p.path or '').replace(chr(92), '/').split('/')[-1].lower() for p in pcs_now}
+            lacking = set()
+            for p in pcs_now:
+                if p.cls != 'vkModel' or (p.cls, p.path) in shipped_paths:
+                    continue
+                for m in re.finditer(rb'([A-Za-z0-9_./\\-]+\.vk)\x00', p.body):
+                    n = m.group(1).decode('latin1').replace(chr(92), '/').split('/')[-1]
+                    if n.lower() not in have_now:
+                        lacking.add(n)
+            if not lacking:
+                break
+            for n in sorted(lacking):
+                for c, _n in LEVELS:
+                    try:
+                        sd = self._p.read(f'{c}/{c}D.PCK', original=True)
+                    except FileNotFoundError:
+                        continue
+                    sm = {k.lower(): k for k in models.models_in(sd)}
+                    if n.lower() in sm:
+                        nd, nl = _props.import_model(nd, nl, sd, self._p.read(f'{c}/{c}.PCK', original=True), sm[n.lower()])
+                        done.append([n, c])
+                        break
+        nd, moved = aitypes.fix_order(nd, shipped_d)
+        for mname in moved:
+            done.append([mname, 'reordered'])
         # repair: a sequence the level's models name but it lacks (a Sedan copied from KW2
         # by 1.8.2 or older brought its water mine without mine_bolt.vkts: no load)
         lost = [n for n in aitypes.missing_sequences(nd)
@@ -493,6 +566,38 @@ class Api(MediaMixin):
         r = self.ai_lines(code)
         r['modded_files'] = self._p.modded_files()
         return r
+
+    @safe
+    def ai_snap(self, code, x, y, z):
+        """The nearest point on the level's AI lines to (x, y, z): position, the heading
+        an object there faces when it drives along the line (HPR h = atan2(-dx, dy) in
+        degrees, checked against the shipped enemies), the segment and its distance.
+        A placed enemy joins the segment nearest it; this puts it right on the line."""
+        from . import aifile
+        path = self._p.level_files(code, False)['ai']
+        ai = aifile.parse(self._p.read(path))
+        best = None
+        q = np.array([float(x), float(y), float(z)])
+        for sg in ai['segments']:
+            for ln in sg['lanes']:
+                P = np.array([p[:3] for p in ln['points']], np.float64)
+                if len(P) < 2:
+                    continue
+                A, B = P[:-1], P[1:]
+                AB = B - A
+                L2 = np.maximum((AB[:, :2] ** 2).sum(1), 1e-9)
+                t = np.clip(((q[:2] - A[:, :2]) * AB[:, :2]).sum(1) / L2, 0, 1)
+                C = A + AB * t[:, None]
+                dist = np.hypot(C[:, 0] - q[0], C[:, 1] - q[1])
+                i = int(np.argmin(dist))
+                if best is None or dist[i] < best[0]:
+                    best = (float(dist[i]), C[i], AB[i], sg['name'], ln['name'])
+        if best is None:
+            return {'error': 'This level has no AI lines'}
+        d, c, ab, seg, lane = best
+        h = float(np.degrees(np.arctan2(-ab[0], ab[1])))
+        return {'xyz': [round(float(v), 6) for v in c], 'h': round(h, 6), 'segment': seg, 'lane': lane,
+                'distance': round(d, 2)}
 
     @safe
     def ai_export_obj(self, code):
@@ -823,13 +928,29 @@ class Api(MediaMixin):
                 types[(b.kind, t)] = typemodels.resolve(t, b.kind, list(ms), tm)
         need = {n for v in types.values() for n in v}
         out_models, instances = {}, []
+        # props the shipped level places (model + position): the rest were added here
+        from collections import Counter
+        shipped_refs = Counter()
+        try:
+            od = self._p.read(dpath, original=True)
+            for n0, ob0 in models.models_in(od).items():
+                if n0.lower().endswith('_ext.vk'):
+                    r0 = models.read_model(od, ob0)
+                    for ref in (r0['refs'] if r0 else []):
+                        shipped_refs[(ref['name'].lower(), tuple(round(v, 2) for v in ref['m'][12:15]))] += 1
+        except Exception:      # noqa: BLE001
+            pass
         for n, ob in ms.items():
             if n.lower().endswith('_ext.vk'):
                 r = models.read_model(dd, ob)
                 refs = r['refs'] if r else []
                 for ref in refs:     # flags are render bits (0x2/0x4/0x8/0x10); every ref is drawn
+                    key = (ref['name'].lower(), tuple(round(v, 2) for v in ref['m'][12:15]))
+                    added = shipped_refs[key] <= 0
+                    if not added:
+                        shipped_refs[key] -= 1
                     instances.append({'model': ref['name'], 'm': ref['m'], 'ext': n, 'moff': ref['moff'],
-                                      'twin': None, 'flags': ref['flags']})
+                                      'twin': None, 'flags': ref['flags'], 'added': added})
                     need.add(ref['name'])
         for n in need:
             if n in ms:
@@ -1369,15 +1490,47 @@ class Api(MediaMixin):
         self._arc.pop(path.upper(), None)
 
     @safe
-    def tex_import(self, path, i):
+    @safe
+    def tex_copies(self, path, i):
+        """Every texture in the game with this one's file name: [{arc, i, w, h}] (the
+        Interceptor's interceptor_all.rgb is in MENU.PCK and in each level's story and
+        2-player archive; a level's sky textures in both of its archives - the game draws
+        the copy of the archive it has loaded, so replacing one copy changes only that)."""
+        arc0, k0 = self._tex_ref(path, i)
+        d0, ts0 = self._archive(arc0)
+        key = ts0[k0].name.replace('\\', '/').split('/')[-1].lower()
+        out = []
+        for arc in self._p.texture_archives():
+            try:
+                d, ts = self._archive(arc)
+            except Exception:      # noqa: BLE001
+                continue
+            for j, t in enumerate(ts):
+                if t.name.replace('\\', '/').split('/')[-1].lower() == key:
+                    out.append({'arc': arc, 'i': j, 'w': t.w, 'h': t.h, 'this': arc == arc0 and j == k0})
+        return {'name': key, 'copies': out}
+
+    @safe
+    def tex_import(self, path, i, everywhere=False):
+        """Replace a texture from an image; everywhere = every copy with the same file name
+        in every archive (each in its own size and format)."""
         import webview
         r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.tga)',))
         if not r:
             return {'cancelled': True}
         f = r if isinstance(r, str) else r[0]
         arc, k = self._tex_ref(path, i)
-        self._import_into(arc, [(k, f)])
-        return {'ok': True, 'png': self.tex_image(arc, k)['png']}
+        done = [arc]
+        if everywhere:
+            by_arc = {}
+            for c in self.tex_copies(path, i)['copies']:
+                by_arc.setdefault(c['arc'], []).append(c['i'])
+            for a, idx in by_arc.items():
+                self._import_into(a, [(j, f) for j in idx])
+            done = sorted(by_arc)
+        else:
+            self._import_into(arc, [(k, f)])
+        return {'ok': True, 'png': self.tex_image(arc, k)['png'], 'archives': done, 'modded': self._p.modded_files()}
 
     @safe
     def tex_import_folder(self, path):

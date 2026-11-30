@@ -9,10 +9,13 @@ toggled in game with the d-pad (which the game does not use while driving).
                  effects, mission scripts); the player's car and camera keep going
     D-pad Right  freeze camera: the camera stays where it is while the car drives on
     R3           uncapped framerate: no frame limiter and no wait for vertical sync (the
-                 game moves by measured frame time, so it still plays at the right speed)
-    L3           draw distance x2: the level's cull radius, the camera's fog range and its
+                 game moves by measured frame time, so it still plays at the right speed);
+                 toggled when R3 is let go, unless a d-pad button was pressed while it was
+                 held (R3 is also the modifier for the second layer below)
+    R3 + Up      draw distance x2: the level's cull radius, the camera's fog range and its
                  far clip doubled (and doubled again when the game changes them), the sky
-                 dome scaled x2 to match
+                 dome scaled x2 to match. (L3 was used first, but the game uses L3.)
+                 While R3 is held the d-pad does not toggle its own mods.
 
 A new level starts with the d-pad toggles off; uncapped framerate stays until R3 again.
 Each toggle shows what changed ("FREEZE TIME ON" ...) at the top right for 2 seconds.
@@ -125,6 +128,7 @@ TPOS, THPR, MAT = 0x60, 0x70, 0x80
 NPOS, NHEAD = 0xc0, 0xcc             # no-clip: its own position and heading
 ALERT_STR, ALERT_X, ALERT_END = 0xd0, 0xd4, 0xd8   # the alert shown, its x, until when
 FREEZE_START, FROZEN_TOTAL = 0xe0, 0xe4             # mission clock while frozen
+R3MOD = 0xe8                                       # a d-pad button was pressed while R3 was held
 
 # alert texts: (name, flag); "<name> ON" / "<name> OFF"
 ALERTS = ['FREEZE TIME', 'FREEZE CAMERA', 'NO CLIP', 'FREE CAMERA', 'UNCAPPED FPS', 'FAR VIEW']   # letters only (the font has no digits); short (left HUD)
@@ -177,12 +181,22 @@ def _frame(a, noclip_addr):
         a.ld('s4', 0, 'sp')
         a.addiu('sp', 'sp', 0x10)
         a.label('tdskip')
-    # R3: uncapped framerate on / off (the window's frame limiter and vsync wait)
+    # R3: uncapped framerate on / off (the window's frame limiter and vsync wait), when
+    # R3 is let go - unless it was used as the modifier for R3 + d-pad meanwhile
     a.lw('t0', 0x54, 's2')
     a.lw('t1', 0x94, 's2')
-    a.beq('t0', 'zero', 'skipr3')
+    a.beq('t0', 'zero', 'r3notpress')
     a.nop()
-    a.bne('t1', 'zero', 'skipr3')
+    a.bne('t1', 'zero', 'r3notpress')
+    a.nop()
+    a.sw('zero', R3MOD, 's1')                            # a new press: not a modifier yet
+    a.label('r3notpress')
+    a.bne('t0', 'zero', 'skipr3')                        # still held
+    a.nop()
+    a.beq('t1', 'zero', 'skipr3')                        # was not held
+    a.nop()
+    a.lw('t2', R3MOD, 's1')
+    a.bne('t2', 'zero', 'skipr3')                        # it was a modifier: no toggle
     a.nop()
     a.lui('t3', hi_lo(GAME_PTR)[0])
     a.lw('t3', hi_lo(GAME_PTR)[1], 't3')
@@ -218,6 +232,24 @@ def _frame(a, noclip_addr):
     a.or_('t1', 't1', 't0')
     a.sw('t1', 8, 't3')
     a.label('skipr3')
+    # while R3 is held the d-pad is the second layer (DRAWDIST reads R3 + Up): a press
+    # marks R3 as a modifier and the d-pad's own toggles are skipped
+    a.lw('t0', 0x54, 's2')
+    a.beq('t0', 'zero', 'layer1')
+    a.nop()
+    for cur in (0x40, 0x44, 0x48, 0x4c):
+        a.lw('t0', cur, 's2')
+        a.lw('t1', cur + 0x40, 's2')
+        a.beq('t0', 'zero', f'l2n{cur:x}')
+        a.nop()
+        a.bne('t1', 'zero', f'l2n{cur:x}')
+        a.nop()
+        a.addiu('t2', 'zero', 1)
+        a.sw('t2', R3MOD, 's1')
+        a.label(f'l2n{cur:x}')
+    a.b('dpaddone')
+    a.nop()
+    a.label('layer1')
     # d-pad: a press (down now, up last frame) toggles
     for cur, flag in ((0x40, FT), (0x44, FC), (0x48, NC), (0x4c, CAM)):
         skip = f'skip{cur:x}'
@@ -279,6 +311,7 @@ def _frame(a, noclip_addr):
             a.jal(GET_HPR)
             a.addiu('a1', 's1', CHPR)
         a.label(skip)
+    a.label('dpaddone')
     # the camera stops following the car while frozen or free (ShGame+0x38)
     a.lw('t0', FC, 's1')
     a.lw('t1', CAM, 's1')
@@ -324,7 +357,7 @@ def _frame(a, noclip_addr):
     a.move('a1', 'zero')
     a.jal('NC_STEP')                                     # no-clip: the car back where it belongs
     a.move('a0', 'zero')
-    a.jal(EXT['DRAWDIST'])                               # L3: draw distance x2
+    a.jal(EXT['DRAWDIST'])                               # R3 + Up: draw distance x2
     a.nop()
     # free camera: move, then place the camera
     a.lw('t0', CAM, 's1')
@@ -704,8 +737,11 @@ def _drawdist(a):
     a.sd('s4', 0x10, 'sp')
     a.sd('s5', 0x20, 'sp')
     a.li('s4', 'DD_DATA')
-    a.lw('t0', 0x50, 's2')                               # L3 pressed (down now, up last frame)
-    a.lw('t1', 0x90, 's2')
+    a.lw('t0', 0x54, 's2')                               # R3 held ...
+    a.beq('t0', 'zero', 'ddnot')
+    a.nop()
+    a.lw('t0', 0x48, 's2')                               # ... and Up pressed (down now, up last frame)
+    a.lw('t1', 0x88, 's2')
     a.beq('t0', 'zero', 'ddnot')
     a.nop()
     a.bne('t1', 'zero', 'ddnot')

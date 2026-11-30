@@ -51,7 +51,7 @@ def main():
     sep = ';'
     cmd = [sys.executable, '-m', 'PyInstaller', '--noconfirm', '--clean', '--windowed',
            '--name', NAME, '--distpath', os.path.join(HERE, 'dist'), '--workpath', os.path.join(HERE, 'build'),
-           '--add-data', f'web{sep}web', '--hidden-import', 'shstudio.api',
+           '--add-data', f'web{sep}web', '--hidden-import', 'shstudio.api', '--hidden-import', 'imageio_ffmpeg',
            '--add-binary', f'native/shaudio.dll{sep}native', '--add-data', f'native/VGMSTREAM-COPYING.txt{sep}native',
            '--exclude-module', 'tkinter', 'SpyHunter_Studio.py']
     icon = os.path.join(HERE, 'icon.ico')

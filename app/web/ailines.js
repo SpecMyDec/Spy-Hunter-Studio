@@ -511,6 +511,9 @@ export function createAI(ctx) {
       `${n} road segments. Blue = road, cyan = water, orange = traffic jam; the marks point the way the AI drives. ` +
       'Click a line to select it, then drag its white handles along the ground (Ctrl+click on it adds a handle, Del removes the orange one). ' +
       'Green = the segments it leads to, red = the ones leading into it.'));
+    box.append(el('p', { class: 'hint' },
+      'Traffic and enemies: a placed enemy or traffic vehicle (Objects) drives along the segment nearest it – use "Snap to AI line" on it in the Objects list to put it right on one. ' +
+      'How much traffic and how many traffic-spawned enemies a segment gets is its Traffic / Enemies setting below (the vehicle types come from the level’s Traffic tab).'));
     const chkB = el('input', { type: 'checkbox' }); chkB.checked = A.showBank;
     chkB.onchange = () => { A.showBank = chkB.checked; build(); };
     box.append(el('label', { class: 'chk', title: 'Lines the level uses for spline movers, targets and the intro flyover (not edited here)' }, chkB, 'Show the other lines (movers, intro camera)'));

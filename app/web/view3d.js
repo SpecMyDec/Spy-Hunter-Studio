@@ -235,6 +235,15 @@ async function loadLevel(force = false) {
       const [m, w] = await Promise.all([call('level_models', LV.data.code, LV.data.mp), call('level_water', LV.data.code, LV.data.mp)]);
       V.mdl = m; V.templates = {}; V.waterData = w; V.waterDirty.clear(); V.waterUndo = [];
       buildProps(); buildWater(); buildSky();
+    } else {
+      // a forced reload after a prop edit (add, duplicate, delete): the props and models
+      // change too, not only the geometry (they used to stay as they were until the level
+      // was opened again)
+      setStatus('Loading models…');
+      V.mdl = await call('level_models', LV.data.code, LV.data.mp);
+      V.templates = {};
+      buildProps();
+      V.dirtyMarkers = true;
     }
     V.key = key;
     V.dirtyMarkers = true;
@@ -581,6 +590,37 @@ function selectProp(o) {
   V.propBox = new THREE.BoxHelper(o, 0xffd23f); V.propBox.material.depthTest = false; V.propBox.renderOrder = 10;
   V.scene.add(V.propBox);
   renderWorldTab();
+}
+/* Props added here (from the Library, duplicated, or moved): not where the shipped level
+   has them. A list to find, select and delete them. */
+function addedPropsSection() {
+  const objs = V.props.children.filter(o => o.userData.prop && o.userData.prop.added);
+  const sec = section(`Props added or moved (${objs.length})`);
+  if (!objs.length) {
+    sec.append(el('p', { class: 'hint' }, 'Props you add from the Library, duplicate or move are listed here.'));
+    return sec;
+  }
+  const byModel = new Map();
+  for (const o of objs) {
+    const n = o.userData.prop.model.split(/[\\/]/).pop();
+    if (!byModel.has(n)) byModel.set(n, []);
+    byModel.get(n).push(o);
+  }
+  const list = el('div', { class: 'proplist' });
+  for (const [n, os] of [...byModel].sort((a, b) => a[0].localeCompare(b[0]))) {
+    list.append(el('div', { class: 'small dim', style: 'margin-top:4px' }, `${n} \u00d7 ${os.length}`));
+    os.forEach((o, i) => {
+      const p = new THREE.Vector3().setFromMatrixPosition(o.matrix);
+      list.append(el('div', { class: 'row gap proprow' + (V.selProp === o ? ' on' : '') },
+        el('button', { class: 'grow', title: 'Select it and fly there', onclick: () => {
+          if (V.pickMode !== 'props') window.V3D.setPickMode('props');
+          selectProp(o); focusOn(p.clone(), 60);
+        } }, `#${i + 1}  ${p.x.toFixed(0)}, ${p.y.toFixed(0)}, ${p.z.toFixed(0)}`),
+        el('button', { class: 'danger', title: 'Delete this prop', onclick: async () => { selectProp(o); await deleteProp(); } }, '\u00d7')));
+    });
+  }
+  sec.append(list, el('p', { class: 'hint' }, 'Grouped by model; the numbers are where each one stands. A moved prop of the level counts as added (it is no longer where the level had it).'));
+  return sec;
 }
 async function commitProp(Wcol) {
   const o = V.selProp; if (!o) return;
@@ -1213,8 +1253,9 @@ function renderWorldTab() {
         el('button', { onclick: duplicateProp }, 'Duplicate (Ctrl+D)'),
         el('button', { class: 'danger', onclick: deleteProp }, 'Delete (Del)'),
         el('button', { onclick: hideProp, title: 'Shrink it to nothing (for props inside groups, which cannot be deleted)' }, 'Hide')),
-      el('p', { class: 'hint' }, 'To add new props use the Library tab (they are baked into the level geometry).'));
+      el('p', { class: 'hint' }, 'To add new props use the Library tab.'));
     box.append(s);
+    box.append(addedPropsSection());
   }
   if (V.pickMode === 'water') {
     const n = V.waterData ? V.waterData.bodies.length : 0;

@@ -263,8 +263,24 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
     dp, tail = vkstream.split(dst_d)
     ext_starts = {o.start for n, o in models.models_in(dst_d).items() if n.lower().endswith('_ext.vk')}
     at = next((i for i, o in enumerate(vk.objects(dst_d)) if o.start in ext_starts), len(dp))
-    at = min([at] + [i for i, p in enumerate(dp)
-                     if p.cls in ('vkModel', 'vkJointAnimation') and base_of(p) in family])
+    # models the level already has that NAME a copied piece must come after it, and the
+    # ones a copied piece names (its debris, e.g. PAN2's own boat_piece.vk for the 18-wheeler)
+    # must come before it: inserting in front of those crashed the level on load
+    names_copied = {base_of(p) for p in copied}
+    named_by_copied = set()
+    for p in copied:
+        named_by_copied |= {m.group(1).decode('latin1').replace(chr(92), '/').split('/')[-1].lower()
+                            for m in re.finditer(rb'([A-Za-z0-9_./\\-]+\.vk(?:anim)?)\x00', p.body)}
+    named_by_copied -= names_copied
+    dependents = [i for i, p in enumerate(dp) if p.cls in ('vkModel', 'vkJointAnimation')
+                  and base_of(p) not in named_by_copied
+                  and any(n.encode('latin1') + b'\0' in p.body for n in names_copied)]
+    deps = [i for i, p in enumerate(dp) if p.cls in ('vkModel', 'vkJointAnimation') and base_of(p) in named_by_copied]
+    at = min([at] + dependents)
+    if deps and max(deps) >= at:
+        at = max(deps) + 1
+        if dependents and min(dependents) < at:
+            raise ValueError(f'{model}: cannot order it among the models it names and those naming it')
     for k, p in enumerate(copied):
         q = vkstream.Piece()
         q.cls, q.name, q.body, q.path, q.data_off = p.cls, p.name, p.body, p.path, p.data_off
@@ -297,6 +313,40 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
         tp.insert(last, q)
         have.add(p.name)
     return new_d, vkstream.join(tp, ttail), [(p.path or '').split('/')[-1] for p in copied]
+
+
+def fix_order(d, shipped_d):
+    """Copied models (pieces the shipped archive lacks) that come before a model they name
+    are moved to just after it (the game looks names up while reading, so a model read
+    before its debris / pieces crashes the load; 1.11 and older put an 18-wheeler copied
+    into Panama 2 in front of PAN2's own boat_piece.vk). -> (new bytes, [moved names])"""
+    pcs, tail = vkstream.split(d)
+    shipped = {(p.cls, p.path) for p in vkstream.split(shipped_d)[0]}
+
+    def base(p):
+        return (p.path or '').replace(chr(92), '/').split('/')[-1].lower()
+    moved = []
+    for _ in range(len(pcs)):
+        pos = {base(p): i for i, p in enumerate(pcs) if p.cls in ('vkModel', 'vkJointAnimation')}
+        hit = None
+        for i, p in enumerate(pcs):
+            if p.cls != 'vkModel' or (p.cls, p.path) in shipped:
+                continue
+            names = {m.group(1).decode('latin1').replace(chr(92), '/').split('/')[-1].lower()
+                     for m in re.finditer(rb'([A-Za-z0-9_./\\-]+\.vk(?:anim)?)\x00', p.body)} - {base(p)}
+            later = [pos[n] for n in names if n in pos and pos[n] > i]
+            if later:
+                hit = (i, max(later))
+                break
+        if hit is None:
+            break
+        i, j = hit
+        p = pcs.pop(i)
+        pcs.insert(j, p)                  # (j shifted down by one: lands just after it)
+        moved.append(base(p))
+    if not moved:
+        return d, []
+    return vkstream.join(pcs, tail), moved
 
 
 def missing_sequences(d):

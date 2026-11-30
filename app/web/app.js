@@ -110,9 +110,40 @@ const NPC_COLOR = '#9fc87a';
 KIND_COLORS.Traffic = NPC_COLOR;
 const POINT_KEYS = ['XYZ', 'TrigXYZ', 'BreakOffTrigXYZ', 'LeftXYZ', 'RightXYZ', 'EXYZ'];
 const DEFAULT_HIDDEN = new Set(['Sound', 'Reverb', 'Voice', 'SatCom']);
+/* The game reads an object's lines in a fixed order and drops the object when 'Enabled' is
+   not where it expects it (objtxt.ORDER in the Studio): per kind, the lines before
+   'Enabled' in order, then the trigger lines after it. */
+const GAME_ORDER = {
+  AI: [['Type', 'XYZ', 'HPR', 'Speed', 'Attack Proximity', 'Attack Distance', 'Attack Minimum Distance', 'Obsolete Distance', 'Formation', 'Objective'], ['BreakOffTrigXYZ', 'TrigXYZ', 'Trig Delay', 'Trig Radius']],
+  Plane: [['Type', 'XYZ', 'Objective'], ['TrigXYZ', 'Trig Delay', 'Trig Radius']],
+  Target: [['Type', 'XYZ', 'HPR', 'SplineNumber', 'Speed', 'Regen', 'Objective'], ['TrigXYZ']],
+  Waypoint: [['LeftXYZ', 'RightXYZ', 'Objective', 'Height'], []],
+  Reverb: [['LeftXYZ', 'RightXYZ', 'Type', 'Depth'], []],
+  Voice: [['LeftXYZ', 'RightXYZ', 'Type'], []],
+  Weapon: [['Type', 'XYZ', 'HPR', 'Vel', 'Timeout', 'Objective'], ['TrigXYZ']],
+  Pfx: [['Type', 'XYZ', 'HPR', 'Scale', 'Objective'], ['TrigXYZ']],
+  Sound: [['Type', 'Name', 'Volume', 'Pitch', 'Distance', 'Falloff', 'XYZ', 'EXYZ', 'Direction', 'Angle', 'AngleFalloff'], ['TrigXYZ']],
+  Splash: [['XYZ', 'Radius', 'Depth', 'Delay'], ['TrigXYZ']],
+  VanDrop: [['XYZ', 'Last'], []], SatCom: [['XYZ', 'HPR', 'Objective'], []], StartPos: [['XYZ', 'HPR'], []],
+};
+function gameOrder(kind, fields) {
+  const o = GAME_ORDER[kind];
+  if (!o || !fields.some(f => f[0] === 'Enabled')) return fields;
+  const [before, after] = o;
+  const head = fields.filter(f => before.includes(f[0])).sort((a, b) => before.indexOf(a[0]) - before.indexOf(b[0]));
+  const other = fields.filter(f => !before.includes(f[0]) && !after.includes(f[0]) && f[0] !== 'Enabled');
+  const en = fields.filter(f => f[0] === 'Enabled').slice(-1);
+  const tail = [], pending = [];
+  for (const f of fields.filter(f => after.includes(f[0]))) {
+    if ((f[0] === 'Trig Delay' || f[0] === 'Trig Radius') && !tail.some(g => g[0] === 'TrigXYZ')) { pending.push(f); continue; }
+    tail.push(f);
+    if (f[0] === 'TrigXYZ' && pending.length) tail.push(...pending.splice(0));
+  }
+  return [...head, ...other, ...en, ...tail, ...pending];
+}
 const NEW_TEMPLATES = {
   AI: [['Type', 'NPC_Sports_Car'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Speed', '40.000000'], ['Enabled', '1'], ['TrigXYZ', '']],
-  Target: [['Type', 'Yellow_Bouy'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
+  Target: [['Type', 'Yellow_Bouy'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Objective', '0'], ['Enabled', '1']],
   Weapon: [['Type', 'R_Mine'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Vel', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
   Plane: [['Type', 'AttackHeli'], ['XYZ', ''], ['Enabled', '1'], ['TrigXYZ', '']],
   Pfx: [['Type', 'explosion'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Scale', '1.000000'], ['Enabled', '1']],
@@ -381,17 +412,46 @@ function renderEditor() {
     box.append(el('div', { class: 'warnline' }, `⚠ ${t} is not used anywhere in this level originally. Its model may not be in this level's archive; test it in game.`));
   const addRow = el('div', { class: 'row gap', style: 'margin-top:8px' });
   const keySel = el('select', {});
-  for (const k of ['TrigXYZ', 'Objective', 'Speed', 'Enabled', 'BreakOffTrigXYZ', 'Attack', 'Attack Distance', 'Formation', 'Scale', 'Vel'])
-    keySel.append(el('option', { value: k }, k));
+  // the lines this kind of object can have and does not have yet (trigger lines repeat)
+  const go = GAME_ORDER[b.kind];
+  const have = new Set(b.fields.map(f => f[0]));
+  const repeatable = new Set(['TrigXYZ', 'BreakOffTrigXYZ', 'Trig Delay', 'Trig Radius']);
+  const offer = go ? [...go[0], 'Enabled', ...go[1]].filter(k => repeatable.has(k) || !have.has(k))
+    : ['TrigXYZ', 'Objective', 'Speed', 'Enabled', 'Scale', 'Vel'];
+  for (const k of offer) keySel.append(el('option', { value: k }, k));
   addRow.append(keySel, el('button', {
     onclick: () => {
       const k = keySel.value; let v = '0';
       if (k.endsWith('XYZ')) { const p = parseXYZ(getField(b, 'XYZ')) || [LV.view.cx, LV.view.cy, 0]; v = [p[0] + 30, p[1], p[2] || 0].map(fmt6).join(' '); }
       if (k === 'Vel') v = '0.000000 0.000000 0.000000';
-      b.fields.push([k, v]); changed(); renderEditor();
+      b.fields.push([k, v]);
+      b.fields = gameOrder(b.kind, b.fields);     // where the game expects it (saving does this too)
+      changed(); renderEditor();
     }
   }, 'Add line'));
   box.append(addRow);
+  // enemies and traffic join the AI line segment nearest them: put one right on a line,
+  // facing the way the AI drives there
+  if (b.kind === 'AI' && getField(b, 'XYZ')) {
+    const info = el('span', { class: 'small dim' });
+    box.append(el('div', { class: 'row gap', style: 'margin-top:8px' },
+      el('button', { title: 'Move it onto the nearest AI driving line and turn it to face along it (it joins that road segment)', onclick: async () => {
+        const p = parseXYZ(getField(b, 'XYZ'));
+        const r = await call('ai_snap', LV.data.code, p[0], p[1], p[2] || 0);
+        if (!r || r.error) return;
+        const setF = (k, v) => { const f = b.fields.find(f => f[0] === k); if (f) f[1] = v; else b.fields.push([k, v]); };
+        setF('XYZ', r.xyz.map(fmt6).join(' '));
+        const hpr = (getField(b, 'HPR') || '0 0 0').split(/\s+/).map(Number);
+        setF('HPR', [r.h, hpr[1] || 0, hpr[2] || 0].map(fmt6).join(' '));
+        b.fields = gameOrder(b.kind, b.fields);
+        changed(); renderEditor();
+        toast(`On ${r.segment} (moved ${r.distance} units)`);
+      } }, 'Snap to AI line'), info));
+    const p = parseXYZ(getField(b, 'XYZ'));
+    if (p) call('ai_snap', LV.data.code, p[0], p[1], p[2] || 0).then(r => {
+      if (r && !r.error) info.textContent = r.distance < 0.5 ? `on ${r.segment}` : `nearest line: ${r.segment}, ${r.distance} units away`;
+    });
+  }
   box.append(el('div', { class: 'row gap', style: 'margin-top:10px' },
     el('button', { onclick: duplicateSel }, 'Duplicate'),
     el('button', { class: 'danger', onclick: deleteSel }, 'Delete'),
@@ -885,10 +945,24 @@ async function renderTexInfo() {
 }
 function fmtName(f) { return { T8: '8-bit paletted (256 colours)', T4: '4-bit paletted (16 colours)', CT32: '32-bit RGBA', CT16: '16-bit RGBA' }[f] || f; }
 async function importTex(i) {
-  const r = await call('tex_import', TEX.path, i);
-  if (r.cancelled) return;
+  // the game keeps a copy of many textures in every level (the Interceptor's, the sky's,
+  // in story and 2-player archives): a level draws its own copy
+  let everywhere = false;
+  const c = await call('tex_copies', TEX.path, i);
+  if (c && !c.error && c.copies.length > 1) {
+    const where = [...new Set(c.copies.map(x => x.arc.split('/').pop().replace(/\.PCK$/i, '')))];
+    everywhere = confirm(`${c.name} is in ${c.copies.length} archives: ${where.join(', ')}.
+
+Each level (and the menus) draws its own copy, so replacing only this one changes it in this archive only.
+
+OK = replace every copy
+Cancel = only this one`);
+  }
+  const r = await call('tex_import', TEX.path, i, everywhere);
+  if (!r || r.cancelled || r.error) return;
   const img = $(`#texGrid .tx[data-i="${i}"] img`); if (img) img.src = r.png;
-  TEX.thumbs[i] = r.png; renderTexInfo(); refreshState(); toast('Texture replaced. Build the ISO to try it in game.');
+  TEX.thumbs[i] = r.png; renderTexInfo(); refreshState();
+  toast(everywhere ? `Texture replaced in ${r.archives.length} archives. Build the ISO to try it in game.` : 'Texture replaced. Build the ISO to try it in game.');
 }
 
 /* ================================================================ boot */
