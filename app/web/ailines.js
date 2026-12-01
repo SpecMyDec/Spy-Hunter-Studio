@@ -7,7 +7,8 @@
    and dropped onto the road surface.
 
    Mouse: click a line to select its segment; drag a handle along the ground; Ctrl+click
-   on the selected line adds a handle; Del removes the active handle. Draw: click along
+   on the selected line adds a handle; Shift+click carries the selected line on from its
+   nearer end; Del removes the active handle. Draw: click along
    the road, Enter (or Finish) ends. Ctrl+Z / Ctrl+Y undo / redo; Save writes the file. */
 import * as THREE from 'three';
 
@@ -21,7 +22,7 @@ export function createAI(ctx) {
   const { V, ray, setRay, raycastWorld, groundZ, renderWorldTab, focusOn } = ctx;
   const A = {
     data: null, code: null, sel: -1, lane: 0, handles: null, active: -1,
-    drawing: null, undo: [], redo: [], dirty: false, showBank: false, linking: false,
+    drawing: null, undo: [], redo: [], dirty: false, showBank: false, linking: false, handover: null,
     drag: null, opts: { width: 12, type: 1, loop: false, spacing: 30 },
     group: new THREE.Group(),
   };
@@ -162,8 +163,21 @@ export function createAI(ctx) {
     A.dirty = true;
   }
 
+  async function selectByName(code, name) {
+    await load(code);
+    for (let k = 0; k < 100 && !A.data; k++) await new Promise(r => setTimeout(r, 100));
+    const i = segs().findIndex(s => s.name === name);
+    if (i < 0) return;
+    A.sel = i; A.lane = 0; loadHandles(); build(); renderWorldTab();
+    const P = segs()[i].lanes[0].points, c = P[Math.floor(P.length / 2)];
+    if (c) focusOn(new THREE.Vector3(c[0], c[1], c[2]), 250);
+  }
   async function load(code, force = false) {
-    if (A.code === code && A.data && !force) return;
+    if (A.code === code && (A.data || A.loading) && !force) { while (A.loading) await new Promise(r => setTimeout(r, 50)); return; }
+    A.loading = true;
+    try { await load0(code); } finally { A.loading = false; }
+  }
+  async function load0(code) {
     A.code = code; A.data = null; A.sel = -1; A.undo = []; A.redo = []; A.dirty = false; A.drawing = null;
     const r = await call('ai_lines', code);
     if (!r || r.error) { build(); renderWorldTab(); return; }
@@ -310,6 +324,19 @@ export function createAI(ctx) {
       if (p) { A.drawing.pts.push(p); build(); renderWorldTab(); }
       return;
     }
+    if (A.handover) {
+      const h = hitLine(e);
+      const from = segs().find(s => s.name === A.handover);
+      A.handover = null;
+      if (h && from) {
+        const t = segs()[h.object.userData.seg];
+        if (t === from) toast('Pick a different segment');
+        else if (t.required) toast(`${t.name} is needed by the game too: pick another segment`);
+        else handOver(from, t);
+      }
+      build(); renderWorldTab();
+      return;
+    }
     if (A.linking) {
       const h = hitLine(e);
       A.linking = false;
@@ -323,6 +350,7 @@ export function createAI(ctx) {
     }
     if (A.handles && hitHandle(e) >= 0) { A.active = hitHandle(e); build(); return; }
     if (e.ctrlKey && A.handles) { insertHandle(e); return; }
+    if (e.shiftKey && A.handles) { extendLine(e); return; }
     const h = hitLine(e);
     if (h) {
       const i = h.object.userData.seg;
@@ -344,6 +372,16 @@ export function createAI(ctx) {
     }
     snapshot();
     A.handles.splice(best, 0, p); A.active = best;
+    applyHandles(); build(); renderWorldTab();
+  }
+
+  function extendLine(e) {
+    // Shift+click: the selected line carries on to the clicked point from its nearer end
+    const p = groundAt(e); if (!p || !A.handles || !A.handles.length) return;
+    const a = A.handles[0], b = A.handles[A.handles.length - 1];
+    const atEnd = Math.hypot(p[0] - b[0], p[1] - b[1]) <= Math.hypot(p[0] - a[0], p[1] - a[1]);
+    snapshot();
+    if (atEnd) { A.handles.push(p); A.active = A.handles.length - 1; } else { A.handles.unshift(p); A.active = 0; }
     applyHandles(); build(); renderWorldTab();
   }
 
@@ -437,8 +475,34 @@ export function createAI(ctx) {
     A.data.segments.splice(A.sel + 1, 0, t);
     A.dirty = true; loadHandles(); build(); renderWorldTab();
   }
+  function handOver(from, t) {
+    // a needed segment deleted: the picked segment takes its name (and so its job), the
+    // links that pointed at the picked one follow the new name
+    snapshot();
+    const oldName = t.name, name = from.name;
+    A.data.segments = segs().filter(s => s !== from);
+    for (const o of segs()) {
+      o.next = o.next.filter(n => n !== name).map(n => (n === oldName ? name : n));
+      o.next = [...new Set(o.next)];
+    }
+    t.name = name; t.required = true; t.changed = true; t.rebound = t.lanes.length === 1 || t.rebound;
+    t.lanes.forEach(l => { l.name = ''; });
+    A.sel = segs().indexOf(t); A.dirty = true;
+    loadHandles();
+    toast(`${oldName} is now ${name}; the old ${name} is deleted`);
+  }
   function deleteSeg() {
-    const s = selSeg(); if (!s || s.required) return;
+    const s = selSeg(); if (!s) return;
+    if (s.required) {
+      const why = (A.data.why || {})[s.name] || 'something in the level';
+      if (!confirm(`The game program looks up ${s.name} by name (${why}), so the level needs a segment with that name.
+
+To delete it, click the segment that should take over this job next: it is renamed ${s.name}. (Esc cancels.)`)) return;
+      A.handover = s.name;
+      renderWorldTab();
+      toast(`Click the segment that becomes ${s.name}`);
+      return;
+    }
     snapshot();
     const name = s.name;
     A.data.segments.splice(A.sel, 1);
@@ -486,7 +550,7 @@ export function createAI(ctx) {
     const mine = () => { e.preventDefault(); e.stopPropagation(); return true; };
     if (k === 'enter' && A.drawing) { finishDraw(); return mine(); }
     if (k === 'escape') {
-      if (A.drawing) { A.drawing = null; } else if (A.linking) { A.linking = false; } else { A.sel = -1; A.handles = null; }
+      if (A.drawing) { A.drawing = null; } else if (A.handover) { A.handover = null; } else if (A.linking) { A.linking = false; } else { A.sel = -1; A.handles = null; }
       build(); renderWorldTab(); return mine();
     }
     if (k === 'backspace' && A.drawing) { A.drawing.pts.pop(); build(); renderWorldTab(); return mine(); }
@@ -509,7 +573,7 @@ export function createAI(ctx) {
     const n = segs().length;
     box.append(el('p', { class: 'hint' },
       `${n} road segments. Blue = road, cyan = water, orange = traffic jam; the marks point the way the AI drives. ` +
-      'Click a line to select it, then drag its white handles along the ground (Ctrl+click on it adds a handle, Del removes the orange one). ' +
+      'Click a line to select it, then drag its white handles along the ground (Ctrl+click on it adds a handle, Shift+click carries the line on from its nearer end, Del removes the orange one). ' +
       'Green = the segments it leads to, red = the ones leading into it.'));
     box.append(el('p', { class: 'hint' },
       'Traffic and enemies: a placed enemy or traffic vehicle (Objects) drives along the segment nearest it – use "Snap to AI line" on it in the Objects list to put it right on one. ' +
@@ -526,6 +590,8 @@ export function createAI(ctx) {
     const s = selSeg();
     if (s) {
       const sec = el('div', { class: 'wsec' }, el('h4', {}, `${s.name}` + (s.required ? ' · needed by the game' : '')));
+      if (s.required) sec.append(el('p', { class: 'small dim' }, `The game uses it for: ${(A.data.why || {})[s.name] || 'the level'}. Deleting it hands the name to another segment you pick.`));
+      if (A.handover) sec.append(el('p', { class: 'small', style: 'color:var(--warn,#e8b84a)' }, `Click the segment that becomes ${A.handover} (Esc cancels)`));
       const ts = el('select', {}); TYPES.forEach(([v, l]) => ts.append(el('option', { value: v }, l)));
       ts.value = s.type; ts.onchange = () => { snapshot(); s.type = +ts.value; A.dirty = true; build(); renderWorldTab(); };
       const sw = el('input', { type: 'number', min: 2, max: 200, step: 0.5, value: s.width, style: 'width:64px' });
@@ -553,7 +619,7 @@ export function createAI(ctx) {
         el('button', { onclick: reverseSeg, title: 'The AI drives it the other way; its links turn round too' }, 'Reverse'),
         el('button', { onclick: splitSeg, disabled: !(s.lanes.length === 1 && A.active > 0 && A.handles && A.active < A.handles.length - 1), title: 'Cut it in two at the active (orange) handle' }, 'Split at handle'),
         el('button', { onclick: deleteHandle, disabled: !(A.active >= 0 && A.handles && A.handles.length > 2) }, 'Delete handle (Del)'),
-        el('button', { class: 'danger', onclick: deleteSeg, disabled: !!s.required, title: s.required ? 'The game program looks this segment up by name: move it instead' : 'Remove the segment and its links' }, 'Delete segment')));
+        el('button', { class: 'danger', onclick: deleteSeg, title: s.required ? 'The game looks this segment up by name: you pick the segment that takes over its name' : 'Remove the segment and its links' }, 'Delete segment')));
       box.append(sec);
     }
     // drawing
@@ -590,9 +656,9 @@ export function createAI(ctx) {
 
   return {
     group: A.group, A,
-    load, build, panel, key, click, onDown, onMove, onUp, scaleHandles,
+    load, build, panel, key, click, onDown, onMove, onUp, scaleHandles, selectByName,
     enter(code) { A.group.visible = true; load(code); },
-    leave() { A.group.visible = false; A.drawing = null; A.linking = false; },
+    leave() { A.group.visible = false; A.drawing = null; A.linking = false; A.handover = null; },
     reset() { A.code = null; A.data = null; dispose(); },
     _finishDraw: finishDraw, _startDraw: startDraw, _save: save, _sample: sampleLine,
   };

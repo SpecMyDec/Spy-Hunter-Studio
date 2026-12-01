@@ -87,6 +87,7 @@
   <section id="page-levels" class="page full">
     <div class="toolbar">
       <select id="lvSel"></select>
+      <button id="lvNew" title="Build a new level from a model (.obj) in this level's place">New level…</button>
       <div class="seg" id="lvMode"><button data-mp="0" class="on">Story</button><button data-mp="1">2-Player</button></div>
       <div class="seg" id="lvView"><button data-v="map" class="on">Map</button><button data-v="3d">3D</button></div>
       <span class="sep"></span>
@@ -117,14 +118,17 @@
           <button data-tab="npc">Traffic</button>
           <button data-tab="pfx">Effects</button>
           <button data-tab="world">World</button>
+          <button data-tab="lvset" title="Music, sky, sun and weapons of this level">Level</button>
           <button data-tab="lib">Library</button>
         </div>
         <div class="tab on" id="tab-objs">
           <div class="row gap tight">
-            <input id="objSearch" placeholder="Filter by kind or type…">
+            <input id="objSearch" placeholder="Search kind or type…">
+            <button id="objFilter" title="Show or hide kinds of objects (and the AI lines and props) in the list and on the map">Filter</button>
             <select id="addKind" title="Kind of object to add"></select>
             <button id="objAdd" title="Add a new object at the centre of the map">Add</button>
           </div>
+          <div id="objFilterBox" class="filterbox" hidden></div>
           <div id="objList" class="objlist"></div>
           <div id="objEdit" class="objedit"></div>
         </div>
@@ -138,6 +142,9 @@
         </div>
         <div class="tab" id="tab-lib">
           <div id="libInfo"></div>
+        </div>
+        <div class="tab" id="tab-lvset">
+          <div id="lvSettings"><p class="dim">Loading…</p></div>
         </div>
         <div class="tab" id="tab-pfx">
           <p class="dim small">How many of each particle effect the level reserves. The order is fixed by the game, so rows can't be added or moved.</p>

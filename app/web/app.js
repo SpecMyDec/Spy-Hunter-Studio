@@ -108,6 +108,8 @@ const KIND_COLORS = {
 };
 const NPC_COLOR = '#9fc87a';
 KIND_COLORS.Traffic = NPC_COLOR;
+KIND_COLORS['AI lines'] = '#45e07a';
+KIND_COLORS.Props = '#9a9aa8';
 const POINT_KEYS = ['XYZ', 'TrigXYZ', 'BreakOffTrigXYZ', 'LeftXYZ', 'RightXYZ', 'EXYZ'];
 const DEFAULT_HIDDEN = new Set(['Sound', 'Reverb', 'Voice', 'SatCom']);
 /* The game reads an object's lines in a fixed order and drops the object when 'Enabled' is
@@ -157,7 +159,8 @@ function isTraffic(b) { return b.kind === 'AI' && /^NPC_/.test(getField(b, 'Type
 function dispKind(b) { return isTraffic(b) ? 'Traffic' : b.kind; }
 
 const LV = { data: null, blocks: [], sel: -1, dirty: false, hidden: new Set(DEFAULT_HIDDEN),
-  view: { cx: 0, cy: 0, scale: 1 }, drag: null, handles: [], npc: null, pfx: null, multi: new Set(), anchor: -1 };
+  view: { cx: 0, cy: 0, scale: 1 }, drag: null, handles: [], npc: null, pfx: null, multi: new Set(), anchor: -1,
+  extras: { props: [], ai: [] }, xsel: null, xmulti: new Set(), xanchor: null };
 
 function lvSetDirty(v) { LV.dirty = v; $('#lvDirty').textContent = v ? 'Unsaved changes' : ''; }
 
@@ -183,12 +186,26 @@ async function initLevels() {
     toast(d.reverted && d.reverted.length ? `Level back to the original (${d.reverted.length} file${d.reverted.length > 1 ? 's' : ''} reverted)` : 'Level was already the original');
   });
   $('#objSearch').addEventListener('input', renderObjList);
+  $('#lvNew').addEventListener('click', async () => {
+    // the New level section lives in the World tab of the 3D view
+    if (!V3D.isVisible()) { $$('#lvView button').forEach(b => b.classList.toggle('on', b.dataset.v === '3d')); V3D.show(true); }
+    $$('#sideTabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === 'world'));
+    $$('.side .tab').forEach(t => t.classList.toggle('on', t.id === 'tab-world'));
+    for (let k = 0; k < 120; k++) {
+      V3D.renderWorldTab();
+      const h = [...document.querySelectorAll('#worldInfo h4, #worldInfo h3')].find(x => /New level from a model/.test(x.textContent));
+      if (h) { const sec = h.closest('.wsec') || h.parentElement; sec.scrollIntoView({ block: 'start', behavior: 'smooth' }); sec.classList.add('flash'); setTimeout(() => sec.classList.remove('flash'), 1600); return; }
+      await new Promise(r => setTimeout(r, 250));
+    }
+  });
+  $('#objFilter').addEventListener('click', () => { const fb = $('#objFilterBox'); fb.hidden = !fb.hidden; renderKindFilters(); });
   $('#objAdd').addEventListener('click', addObject);
   $$('#sideTabs button').forEach(b => b.addEventListener('click', () => {
     $$('#sideTabs button').forEach(x => x.classList.toggle('on', x === b));
     $$('.side .tab').forEach(t => t.classList.toggle('on', t.id === 'tab-' + b.dataset.tab));
     if (b.dataset.tab === 'lib' && window.V3D) V3D.renderLibrary();
     if (b.dataset.tab === 'world' && window.V3D) V3D.renderWorldTab();
+    if (b.dataset.tab === 'lvset') renderLevelSettings();
   }));
   $('#npcAdd').addEventListener('click', () => {
     if (!LV.npc) return toast('The game never loads a random-traffic list for this level. Place traffic as objects instead: Objects tab, Add \u2192 Traffic.', true);
@@ -266,26 +283,285 @@ function setLevel(d, frame) {
   LV.pfx = d.pfx ? d.pfx.map(r => ({ ...r })) : null;
   LV.sel = -1; LV.multi = new Set(); LV.anchor = -1;
   lvSetDirty(false);
-  // kind filters (traffic AI is its own chip, right after AI)
-  const korder = [...d.kinds]; korder.splice(korder.indexOf('AI') + 1, 0, 'Traffic');
-  const kinds = [...new Set(LV.blocks.map(dispKind))].sort((a, b) => korder.indexOf(a) - korder.indexOf(b));
-  const kf = $('#kindFilters'); kf.innerHTML = '';
-  for (const k of kinds) {
-    const n = LV.blocks.filter(b => dispKind(b) === k).length;
-    const lab = el('label', { class: LV.hidden.has(k) ? 'off' : '', title: `Show/hide ${k}` },
-      el('i', { style: `background:${KIND_COLORS[k] || '#aaa'}` }), `${k} ${n}`);
-    lab.addEventListener('click', () => {
-      if (LV.hidden.has(k)) LV.hidden.delete(k); else LV.hidden.add(k);
-      lab.classList.toggle('off', LV.hidden.has(k)); drawMap(); renderObjList();
-    });
-    kf.append(lab);
-  }
+  LV.extras = { props: [], ai: [] }; LV.xsel = null; LV.xmulti = new Set(); LV.xanchor = null;
+  renderKindFilters();
+  loadExtras();
   const ak = $('#addKind'); ak.innerHTML = '';
   for (const k of Object.keys(NEW_TEMPLATES)) ak.append(el('option', { value: k }, k));
   renderObjList(); renderEditor(); renderNpc(); renderPfx();
+  LV.settings = null;
+  if ($('#tab-lvset').classList.contains('on')) renderLevelSettings();
   if (frame) frameAll();
   drawMap();
   if (window.V3D) V3D.levelChanged();
+}
+
+/* kinds shown / hidden: the toolbar chips and the Objects tab's Filter box share LV.hidden.
+   Besides the object kinds there are the level's AI driving lines and its props. */
+function kindCounts() {
+  const korder = [...LV.data.kinds]; korder.splice(korder.indexOf('AI') + 1, 0, 'Traffic');
+  const kinds = [...new Set(LV.blocks.map(dispKind))].sort((a, b) => korder.indexOf(a) - korder.indexOf(b));
+  const out = kinds.map(k => [k, LV.blocks.filter(b => dispKind(b) === k).length]);
+  if (LV.extras.ai.length) out.push(['AI lines', LV.extras.ai.length]);
+  if (LV.extras.props.length) out.push(['Props', LV.extras.props.length]);
+  return out;
+}
+function toggleKind(k, on) {
+  if (on === undefined) on = LV.hidden.has(k);
+  if (on) LV.hidden.delete(k); else LV.hidden.add(k);
+  renderKindFilters(); drawMap(); renderObjList();
+}
+function renderKindFilters() {
+  if (!LV.data) return;
+  const kc = kindCounts();
+  const kf = $('#kindFilters'); kf.innerHTML = '';
+  for (const [k, n] of kc) {
+    const lab = el('label', { class: LV.hidden.has(k) ? 'off' : '', title: `Show/hide ${k}` },
+      el('i', { style: `background:${KIND_COLORS[k] || '#aaa'}` }), `${k} ${n}`);
+    lab.addEventListener('click', () => toggleKind(k));
+    kf.append(lab);
+  }
+  const fb = $('#objFilterBox'); if (!fb) return;
+  fb.innerHTML = '';
+  for (const [k, n] of kc) {
+    const c = el('input', { type: 'checkbox' }); c.checked = !LV.hidden.has(k);
+    c.onchange = () => toggleKind(k, c.checked);
+    fb.append(el('label', { class: 'chk' }, c, el('i', { style: `background:${KIND_COLORS[k] || '#aaa'}` }), `${k} (${n})`));
+  }
+  fb.append(el('div', { class: 'row gap', style: 'margin-top:4px' },
+    el('button', { onclick: () => { kc.forEach(([k]) => LV.hidden.delete(k)); renderKindFilters(); drawMap(); renderObjList(); } }, 'Show all'),
+    el('button', { onclick: () => { kc.forEach(([k]) => LV.hidden.add(k)); renderKindFilters(); drawMap(); renderObjList(); } }, 'Hide all')));
+  const n = kc.filter(([k]) => LV.hidden.has(k)).length;
+  $('#objFilter').textContent = n ? `Filter (${n} hidden)` : 'Filter';
+}
+async function loadExtras() {
+  if (!LV.data) return;
+  const code = LV.data.code, mp = LV.data.mp;
+  const r = await call('level_extras', code, mp);
+  if (!r || r.error || !LV.data || LV.data.code !== code || LV.data.mp !== mp) return;
+  LV.extras = r;
+  if (LV.xsel && !extraOf(LV.xsel)) LV.xsel = null;
+  if (LV.xsel) LV.xmulti = new Set([...LV.xmulti].filter(k => extraOf({ type: LV.xsel.type, key: k })));
+  else LV.xmulti = new Set();
+  renderKindFilters(); renderObjList(); drawMap();
+  if (LV.sel < 0) { renderEditor(); updateSelInfo(); }
+}
+window.reloadExtras = loadExtras;
+function extraOf(x) {
+  if (!x) return null;
+  return x.type === 'ai' ? LV.extras.ai.find(a => a.name === x.key) : LV.extras.props.find(p => p.moff === x.key);
+}
+function extraLabel(x, e) {
+  return x.type === 'ai' ? `AI line ${e.name}` : `Prop ${LV.extras.props.indexOf(e) + 1} \u00b7 ${e.model}`;
+}
+function extrasListed(type) {
+  // the AI lines / props as the list shows them (search and filter applied), keys in order
+  const q = $('#objSearch').value.trim().toLowerCase();
+  if (type === 'ai') return LV.hidden.has('AI lines') ? [] : LV.extras.ai.filter(a => !q || `ai lines ai line ${a.name} ${a.required ? 'needed by the game' : ''}`.toLowerCase().includes(q)).map(a => a.name);
+  return LV.hidden.has('Props') ? [] : LV.extras.props.filter(p => !q || `props prop ${p.model} ${p.added ? 'added' : ''}`.toLowerCase().includes(q)).map(p => p.moff);
+}
+function selectExtra(x, center = true, mode = 'single') {
+  LV.sel = -1; LV.multi = new Set(); LV.anchor = -1;
+  const same = LV.xsel && LV.xsel.type === x.type;
+  if (mode === 'toggle' && same) {
+    if (LV.xmulti.has(x.key)) {
+      LV.xmulti.delete(x.key);
+      if (!LV.xmulti.size) { LV.xsel = null; LV.xanchor = null; renderObjList(); renderEditor(); updateSelInfo(); drawMap(); return; }
+      if (LV.xsel.key === x.key) x = { type: x.type, key: [...LV.xmulti][LV.xmulti.size - 1] };
+    } else LV.xmulti.add(x.key);
+    LV.xanchor = x.key; center = false;
+  } else if (mode === 'range' && same && LV.xanchor !== null) {
+    const order = extrasListed(x.type);
+    let a = order.indexOf(LV.xanchor), b = order.indexOf(x.key);
+    if (a < 0) a = b;
+    const [lo, hi] = a < b ? [a, b] : [b, a];
+    LV.xmulti = new Set(order.slice(lo, hi + 1));
+    center = false;
+  } else {
+    LV.xmulti = new Set([x.key]); LV.xanchor = x.key;
+  }
+  LV.xsel = x;
+  const e = extraOf(x);
+  if (e && center) { LV.view.cx = e.xyz[0]; LV.view.cy = e.xyz[1]; }
+  renderObjList(); renderEditor(); updateSelInfo(); drawMap();
+  if (e && window.V3D && V3D.isVisible() && center) {
+    if (x.type === 'ai') V3D.selectAILine(e.name); else V3D.selectPropAt(e.moff);
+  }
+}
+async function deleteExtras() {
+  const type = LV.xsel.type, keys = [...LV.xmulti];
+  if (type === 'ai') {
+    const ai = window.V3D && V3D._V && V3D._V.ai && V3D._V.ai.A;
+    if (ai && ai.dirty && !confirm('The AI lines editor (3D view) has unsaved changes; they are lost. Delete anyway?')) return;
+    const needed = keys.filter(k => (extraOf({ type, key: k }) || {}).required);
+    if (!confirm(`Delete ${keys.length - needed.length} AI line${keys.length - needed.length === 1 ? '' : 's'} and the links to them?` +
+      (needed.length ? `\n\n${needed.length} of them the game needs (${needed.join(', ')}): those stay. Delete one of them on its own in the AI lines editor to hand its name to another segment.` : ''))) return;
+    const r = await call('ai_delete', LV.data.code, keys);
+    if (!r || r.error) return;
+    toast(`${r.deleted.length} AI line${r.deleted.length === 1 ? '' : 's'} deleted` + (r.skipped.length ? `, ${r.skipped.length} needed by the game kept` : ''));
+    LV.data.splines = r.segments.flatMap(sg => sg.lanes.map(l => l.points)).concat(r.bank || []);
+    if (window.V3D && V3D._V && V3D._V.ai && V3D._V.ai.A.code === LV.data.code) V3D._V.ai.load(LV.data.code, true);
+  } else {
+    if (!confirm(`Delete ${keys.length} prop${keys.length === 1 ? '' : 's'}?`)) return;
+    const r = await call('prop_delete_many', LV.data.code, LV.data.mp, keys);
+    if (!r || r.error) return;
+    toast(`${r.deleted} prop${r.deleted === 1 ? '' : 's'} deleted` + (r.skipped ? ` (${r.skipped} inside groups could not be: hide those in the 3D view)` : ''));
+    if (window.V3D && V3D.isVisible()) V3D.levelChanged();
+  }
+  LV.xsel = null; LV.xmulti = new Set(); LV.xanchor = null;
+  refreshState(); await loadExtras(); renderEditor(); updateSelInfo(); drawMap();
+}
+window.selectExtra = selectExtra;
+function renderExtraEditor(box) {
+  const x = LV.xsel, e = extraOf(x);
+  if (!e) return;
+  if (LV.xmulti.size > 1) {
+    const what = x.type === 'ai' ? 'AI lines' : 'props';
+    const needed = x.type === 'ai' ? [...LV.xmulti].filter(k => (extraOf({ type: 'ai', key: k }) || {}).required).length : 0;
+    box.append(el('div', { class: 'multibar' }, el('b', {}, `${LV.xmulti.size} ${what} selected`),
+      el('button', { class: 'danger', onclick: deleteExtras }, 'Delete all (Del)'),
+      el('span', { class: 'dim small' }, x.type === 'ai'
+        ? (needed ? `${needed} of them the game needs: those stay when you delete.` : 'Their links go with them.')
+        : 'Ctrl+click adds or removes one, Shift+click selects everything listed between.')));
+  }
+  const go3d = async () => {
+    if (!V3D.isVisible()) { $$('#lvView button').forEach(b => b.classList.toggle('on', b.dataset.v === '3d')); await V3D.show(true); }
+    if (x.type === 'ai') V3D.selectAILine(e.name); else V3D.selectPropAt(e.moff);
+  };
+  if (x.type === 'ai') {
+    box.append(el('h3', {}, 'AI line', el('span', { class: 'dim' }, '  ' + e.name)));
+    const TY = { 1: 'Road', 2: 'Road (2)', 3: 'Road (3)', 4: 'Water', 5: 'Water (2)', 6: 'Water (3)', 7: 'Traffic jam' };
+    box.append(el('p', { class: 'small' }, `${TY[e.type] || 'Kind ' + e.type} \u00b7 middle at ${e.xyz.map(v => v.toFixed(0)).join(', ')}`));
+    if (e.required) box.append(el('p', { class: 'hint' }, 'The game looks this segment up by name. Deleting it in the AI lines editor hands its name to another segment you pick.'));
+    box.append(el('button', { class: 'primary', onclick: go3d }, 'Edit in the 3D view'),
+      el('p', { class: 'hint' }, 'AI lines are edited in the 3D view (Click picks: AI lines): drag handles, Shift+click to carry a line on, draw new roads, delete segments.'));
+  } else {
+    box.append(el('h3', {}, 'Prop', el('span', { class: 'dim' }, '  ' + e.model)));
+    box.append(el('p', { class: 'small' }, `At ${e.xyz.map(v => v.toFixed(1)).join(', ')}` + (e.added ? ' \u00b7 added or moved here' : ' \u00b7 placed by the level')));
+    box.append(el('button', { class: 'primary', onclick: go3d }, 'Select in the 3D view'),
+      el('p', { class: 'hint' }, 'Props are moved, duplicated and deleted in the 3D view (Click picks: Props).'));
+  }
+}
+
+/* ---------------------------------------------------------------- Level tab: music, sky,
+   sun and weapons (levelmods.py; saved at once, Revert level puts them back) */
+async function renderLevelSettings(force = false) {
+  const box = $('#lvSettings');
+  if (!LV.data) return;
+  const code = LV.data.code;
+  if (!LV.settings || force || LV.settings._code !== code) {
+    box.innerHTML = '<p class="dim">Loading…</p>';
+    const r = await call('level_settings', code);
+    if (!r || r.error) { box.innerHTML = ''; box.append(el('p', { class: 'dim' }, (r && r.error) || 'Could not read the level settings')); return; }
+    r._code = code; LV.settings = r;
+  }
+  const S = LV.settings;
+  box.innerHTML = '';
+  const apply = async (fn, ...args) => {
+    const r = await call(fn, code, ...args);
+    if (!r || r.error) return;
+    r.settings._code = code; LV.settings = r.settings;
+    refreshState(); renderLevelSettings();
+    return r;
+  };
+  const sec = (t, ...kids) => el('div', { class: 'wsec' }, el('h4', {}, t), ...kids);
+  const story = LV.data.mp ? ' (story and 2-player)' : '';
+
+  // music
+  const ms = el('select', {});
+  S.music_list.forEach((n, i) => ms.append(el('option', { value: i }, n.replace(/^spyhunter - /, '') + (i === S.music_default ? ' (game default)' : ''))));
+  ms.value = S.music ?? S.music_default;
+  ms.onchange = async () => { await apply('level_music_set', +ms.value === S.music_default ? null : +ms.value); toast('Music set'); };
+  box.append(sec('Music', el('div', { class: 'row gap' }, ms),
+    el('p', { class: 'hint' }, 'The track that loops through the level. The two "Eye Spy" stingers are only 8 and 16 seconds long. To use your own song, replace one of these tracks on the Audio page.')));
+
+  // sky
+  const ss = el('select', {});
+  ss.append(el('option', { value: '' }, 'No sky'));
+  for (const [k, label] of S.skies) ss.append(el('option', { value: k }, label + (k === S.sky_default ? ' (game default)' : '')));
+  ss.value = S.sky;
+  ss.onchange = async () => {
+    toast('Copying the sky…');
+    await apply('level_sky_set', ss.value === S.sky_default ? null : ss.value);
+    toast(ss.value ? 'Sky changed' : 'Sky removed');
+    if (window.V3D && V3D.isVisible()) V3D.levelChanged();
+  };
+  box.append(sec('Sky', el('div', { class: 'row gap' }, ss),
+    el('p', { class: 'hint' }, `Another level's sky dome, copied into this level${story ? ' (story and 2-player archives)' : ''}. Its textures can then be replaced on the Textures page like any other.`)));
+
+  // sun
+  const toHex = c => '#' + c.map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('');
+  const fromHex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255);
+  const split = c => { const m = Math.max(...c, 1e-6); return [c.map(v => v / m), m]; };
+  const sun = S.sun;
+  const [dcol, dstr] = split(sun.diffuse), [acol, astr] = split(sun.ambient);
+  const dIn = el('input', { type: 'color', value: toHex(dcol) });
+  const dS = el('input', { type: 'range', min: 0, max: 2, step: 0.05, value: dstr.toFixed(2) });
+  const aIn = el('input', { type: 'color', value: toHex(acol) });
+  const aS = el('input', { type: 'range', min: 0, max: 2, step: 0.05, value: astr.toFixed(2) });
+  const d = sun.direction;
+  const head0 = Math.round(((Math.atan2(-d[0], -d[1]) * 180 / Math.PI) + 360) % 360);
+  const elev0 = Math.round(Math.asin(Math.max(-1, Math.min(1, -d[2]))) * 180 / Math.PI);
+  const hS = el('input', { type: 'range', min: 0, max: 359, step: 1, value: head0 });
+  const eS = el('input', { type: 'range', min: 5, max: 90, step: 1, value: Math.max(5, elev0) });
+  const lab = (t, inp, out) => el('label', { class: 'small row gap' }, el('span', { style: 'width:110px' }, t), inp, out || '');
+  const vD = el('span', { class: 'small dim' }, dstr.toFixed(2)), vA = el('span', { class: 'small dim' }, astr.toFixed(2));
+  const vH = el('span', { class: 'small dim' }, head0 + '\u00b0'), vE = el('span', { class: 'small dim' }, Math.max(5, elev0) + '\u00b0');
+  dS.oninput = () => { vD.textContent = (+dS.value).toFixed(2); };
+  aS.oninput = () => { vA.textContent = (+aS.value).toFixed(2); };
+  hS.oninput = () => { vH.textContent = hS.value + '\u00b0'; };
+  eS.oninput = () => { vE.textContent = eS.value + '\u00b0'; };
+  const saveSun = async () => {
+    const h = +hS.value * Math.PI / 180, e = +eS.value * Math.PI / 180;
+    const dir = [-Math.sin(h) * Math.cos(e), -Math.cos(h) * Math.cos(e), -Math.sin(e)];
+    const diff = fromHex(dIn.value).map(v => v * +dS.value);
+    const ratio = Math.max(...sun.diffuse, 1e-6);
+    const spec = sun.specular.map(v => v * (+dS.value / ratio));
+    await apply('level_sun_set', { direction: dir, diffuse: diff, specular: spec, ambient: fromHex(aIn.value).map(v => v * +aS.value) });
+    toast('Sun light saved');
+  };
+  [dIn, dS, aIn, aS, hS, eS].forEach(i => { i.onchange = saveSun; });
+  const sunMod = JSON.stringify(sun) !== JSON.stringify(S.sun_default);
+  box.append(sec('Sun light',
+    lab('Sun colour', dIn), lab('Sun strength', dS, vD), lab('Shade colour', aIn), lab('Shade strength', aS, vA),
+    lab('Sun from (compass)', hS, vH), lab('Sun height', eS, vE),
+    el('div', { class: 'row gap' }, el('button', { disabled: !sunMod, onclick: async () => { await apply('level_sun_set', null); toast('Sun back to the game\u2019s'); } }, 'Game default')),
+    el('p', { class: 'hint' }, 'Lights the cars, props and targets. The road and buildings have their lighting baked into their vertex colours, so the sun does not change them. Shade = the light on the sides facing away from the sun. Strength above 1 may wash colours out.')));
+
+  // weapons
+  const W = { ...S.weapons }, A = { ...S.ammo };
+  const tbl = el('div', { class: 'wgrid' });
+  for (const [key, label, opts] of S.slots) {
+    const sel = el('select', {});
+    if (key !== 'gun') sel.append(el('option', { value: -1 }, 'None'));
+    for (const [id, n] of opts) sel.append(el('option', { value: id }, n));
+    sel.value = W[key];
+    sel.onchange = () => { W[key] = +sel.value; };
+    let am = '';
+    if (key in S.ammo_default) {
+      // the game's amount is also the most the HUD's ammo dial can show (more crashes the game)
+      const top = () => key === 'missile' ? (S.ammo_default.missile / (S.weapons.missile === 9 ? 4 : 1)) * (W.missile === 9 ? 4 : 1) : S.ammo_default[key];
+      am = el('input', { type: 'number', min: 1, max: top(), step: 1, placeholder: String(top()), value: A[key] ?? '', style: 'width:72px', title: `Ammo, 1 to ${top()} (empty = the game\u2019s amount; the HUD dial cannot show more). The vans refill to this.` });
+      am.onchange = () => { A[key] = am.value === '' ? null : Math.max(1, Math.min(top(), +am.value)); am.value = A[key] ?? ''; };
+      if (key === 'missile') sel.addEventListener('change', () => { am.max = top(); am.placeholder = String(top()); if (A.missile) { A.missile = Math.min(A.missile, top()); am.value = A.missile; } });
+    }
+    const dflt = S.weapons_default[key];
+    tbl.append(el('span', { class: 'small' }, label), sel, am, el('span', { class: 'small dim' }, dflt < 0 ? 'game: none' : 'game: ' + (opts.find(o => o[0] === dflt) || [0, dflt])[1]));
+  }
+  box.append(sec('Weapons',
+    el('p', { class: 'small dim' }, 'What the player has in this level (from the start; the weapons vans refill the ammo).'),
+    tbl,
+    el('div', { class: 'row gap', style: 'margin-top:6px' },
+      el('button', { class: 'primary', onclick: async () => {
+        const r = await apply('level_weapons_set', W, A);
+        // the effect counts may have changed: the Effects tab must not write its old ones back
+        const fresh = await call('level_load', code, LV.data.mp);
+        if (fresh && !fresh.error && LV.data.code === code) { LV.pfx = fresh.pfx ? fresh.pfx.map(x => ({ ...x })) : null; LV.data.pfx = fresh.pfx; renderPfx(); }
+        if (r) toast('Weapons saved' + (r.added && r.added.length ? ` (effects copied in: ${[...new Set(r.added.map(a => a[0].replace(/\.vk$/i, '')))].join(', ')})` : ''));
+      } }, 'Save weapons'),
+      el('button', { disabled: !S.weapons_own, onclick: async () => { await apply('level_weapons_set', null, null); toast('Weapons back to the game\u2019s'); } }, 'Game default')),
+    el('p', { class: 'hint' }, 'Ammo can be lowered, not raised: the HUD’s ammo dial is sized for the game’s amount. Keep the machine gun and at least one of oil, smoke and flame: the weapon switch needs one of each. A weapon the level never had brings its effects along (their counts on the Effects tab, their models copied from a level that has them).')));
+  box.append(el('p', { class: 'hint' }, 'Each change here is saved straight away. Revert level puts all of it back.'));
 }
 
 function blockColor(b) {
@@ -316,6 +592,21 @@ function renderObjList() {
       onclick: e => select(i, true, e.shiftKey ? 'range' : (e.ctrlKey || e.metaKey) ? 'toggle' : 'single') },
       el('i', { style: `background:${blockColor(b)}` }), el('span', { class: 'k' }, isTraffic(b) ? `Traffic ${b.index}` : `${b.kind} ${b.index}`), el('span', { class: 't' }, t)));
   });
+  // the level's AI driving lines and props after the objects
+  const xs = LV.xsel;
+  if (!LV.hidden.has('AI lines')) for (const a of LV.extras.ai) {
+    const t = a.required ? 'needed by the game' : '';
+    if (q && !(`ai lines ai line ${a.name} ${t}`.toLowerCase().includes(q))) continue;
+    const on = xs && xs.type === 'ai' && LV.xmulti.has(a.name);
+    frag.append(el('div', { class: 'it' + (on ? ' sel' : '') + (xs && xs.type === 'ai' && xs.key === a.name ? ' primary' : ''), onclick: ev => selectExtra({ type: 'ai', key: a.name }, true, ev.shiftKey ? 'range' : (ev.ctrlKey || ev.metaKey) ? 'toggle' : 'single') },
+      el('i', { style: `background:${KIND_COLORS['AI lines']}` }), el('span', { class: 'k' }, `AI line ${a.name.replace('ShTrackNode', '')}`), el('span', { class: 't' }, a.name + (a.required ? ' \u00b7 needed' : ''))));
+  }
+  if (!LV.hidden.has('Props')) LV.extras.props.forEach((pr, i) => {
+    if (q && !(`props prop ${pr.model} ${pr.added ? 'added' : ''}`.toLowerCase().includes(q))) return;
+    const on = xs && xs.type === 'prop' && LV.xmulti.has(pr.moff);
+    frag.append(el('div', { class: 'it' + (on ? ' sel' : '') + (xs && xs.type === 'prop' && xs.key === pr.moff ? ' primary' : ''), onclick: ev => selectExtra({ type: 'prop', key: pr.moff }, true, ev.shiftKey ? 'range' : (ev.ctrlKey || ev.metaKey) ? 'toggle' : 'single') },
+      el('i', { style: `background:${KIND_COLORS.Props}` }), el('span', { class: 'k' }, `Prop ${i + 1}`), el('span', { class: 't' }, pr.model.replace(/\.vk$/i, '') + (pr.added ? ' \u00b7 added' : ''))));
+  });
   list.append(frag);
   const s = list.querySelector('.sel'); if (s) s.scrollIntoView({ block: 'nearest' });
 }
@@ -328,6 +619,7 @@ function visibleOrder() {
   });
 }
 function select(i, center = false, mode = 'single') {
+  LV.xsel = null;
   if (mode === 'toggle' && i >= 0) {
     if (LV.multi.has(i)) { LV.multi.delete(i); if (LV.sel === i) LV.sel = LV.multi.size ? [...LV.multi][LV.multi.size - 1] : -1; }
     else { LV.multi.add(i); LV.sel = i; }
@@ -343,7 +635,7 @@ function select(i, center = false, mode = 'single') {
   } else {
     LV.sel = i; LV.multi = new Set(i >= 0 ? [i] : []); LV.anchor = i;
   }
-  if (LV.sel >= 0 && LV.hidden.has(dispKind(LV.blocks[LV.sel]))) { LV.hidden.delete(dispKind(LV.blocks[LV.sel])); setLevelFiltersUI(); }
+  if (LV.sel >= 0 && LV.hidden.has(dispKind(LV.blocks[LV.sel]))) { LV.hidden.delete(dispKind(LV.blocks[LV.sel])); renderKindFilters(); }
   renderObjList(); renderEditor(); updateSelInfo();
   if (center && i >= 0) {
     const p = parseXYZ(getField(LV.blocks[i], 'XYZ')) || parseXYZ(getField(LV.blocks[i], 'LeftXYZ'));
@@ -354,17 +646,17 @@ function select(i, center = false, mode = 'single') {
 function updateSelInfo() {
   const box = $('#selInfo'); if (!box) return;
   const n = LV.multi.size;
+  if ((!n || LV.sel < 0) && extraOf(LV.xsel)) {
+    box.textContent = LV.xmulti.size > 1 ? `${LV.xmulti.size} ${LV.xsel.type === 'ai' ? 'AI lines' : 'props'} selected \u00b7 last: ${extraLabel(LV.xsel, extraOf(LV.xsel))}` : `Selected: ${extraLabel(LV.xsel, extraOf(LV.xsel))}`;
+    box.className = 'selbadge'; return;
+  }
   if (!n || LV.sel < 0) { box.textContent = 'Nothing selected'; box.className = 'selbadge none'; return; }
   const b = LV.blocks[LV.sel];
   const name = `${isTraffic(b) ? 'Traffic' : b.kind} ${b.index}${blockLabel(b) ? ' \u00b7 ' + blockLabel(b) : ''}`;
   box.textContent = n > 1 ? `${n} objects selected \u00b7 last: ${name}` : `Selected: ${name}`;
   box.className = 'selbadge';
 }
-function setLevelFiltersUI() {
-  $$('#kindFilters label').forEach(l => {
-    const k = l.textContent.replace(/\s\d+$/, ''); l.classList.toggle('off', LV.hidden.has(k));
-  });
-}
+function setLevelFiltersUI() { renderKindFilters(); }
 
 function typeOptions(kind) {
   const lt = (LV.data.level_types[kind] || []);
@@ -374,6 +666,7 @@ function typeOptions(kind) {
 
 function renderEditor() {
   const box = $('#objEdit'); box.innerHTML = '';
+  if (LV.sel < 0 && extraOf(LV.xsel)) { renderExtraEditor(box); return; }
   if (LV.sel < 0) { box.append(el('p', { class: 'dim' }, 'Click a marker on the map or an entry in the list. Ctrl+click adds or removes one; click one entry then Shift+click another to select everything listed between them.')); return; }
   if (LV.multi.size > 1) box.append(el('div', { class: 'multibar' },
     el('b', {}, `${LV.multi.size} objects selected`),
@@ -665,6 +958,7 @@ function setupMap() {
     if (!$('#page-levels').classList.contains('active')) return;
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
     if (e.key === 'Delete' && LV.sel >= 0) { deleteSel(); e.preventDefault(); }
+    else if (e.key === 'Delete' && LV.xsel && LV.xmulti.size && !(window.V3D && V3D.handlesKey())) { deleteExtras(); e.preventDefault(); }
     if ((e.key === 'd' || e.key === 'D') && e.ctrlKey) { duplicateSel(); e.preventDefault(); }
     if ((e.key === 'a' || e.key === 'A') && e.ctrlKey) {
       e.preventDefault();
@@ -724,6 +1018,28 @@ function drawMap() {
     ctx.beginPath();
     s.forEach((p, i) => { const [x, y] = toScreen(p[0], p[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
     ctx.stroke();
+  }
+  // AI driving lines and props (Objects list kinds 'AI lines' / 'Props')
+  const xs = LV.xsel;
+  const poly = pts => { ctx.beginPath(); pts.forEach((p, i) => { const [x, y] = toScreen(p[0], p[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); };
+  if (!LV.hidden.has('AI lines')) {
+    ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(69,224,122,.55)';
+    for (const a of LV.extras.ai) poly(a.points);
+  }
+  if (xs && xs.type === 'ai') {
+    ctx.lineWidth = 4; ctx.strokeStyle = '#ffe14a';
+    for (const k of LV.xmulti) { const a = extraOf({ type: 'ai', key: k }); if (a) poly(a.points); }
+  }
+  if (!LV.hidden.has('Props')) {
+    ctx.fillStyle = 'rgba(154,154,168,.75)';
+    for (const pr of LV.extras.props) { const [x, y] = toScreen(pr.xyz[0], pr.xyz[1]); ctx.fillRect(x - 1.5, y - 1.5, 3, 3); }
+  }
+  if (xs && xs.type === 'prop') {
+    ctx.strokeStyle = '#ffe14a'; ctx.lineWidth = 2;
+    for (const k of LV.xmulti) {
+      const pr = extraOf({ type: 'prop', key: k });
+      if (pr) { const [x, y] = toScreen(pr.xyz[0], pr.xyz[1]); ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.stroke(); }
+    }
   }
   LV.handles = [];
   const r = Math.max(3.5, Math.min(8, 6 * Math.sqrt(LV.view.scale)));

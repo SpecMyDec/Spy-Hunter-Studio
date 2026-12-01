@@ -64,7 +64,7 @@ function init() {
   V.scene.add(V.gizmo);
   V.texLoader = new THREE.TextureLoader();
   V.ai = createAI({ V, ray, setRay, raycastWorld, groundZ, renderWorldTab, focusOn,
-                    onSaved: r => { LV.data.splines = r.segments.flatMap(sg => sg.lanes.map(l => l.points)).concat(r.bank || []); buildTrack(); } });
+                    onSaved: r => { LV.data.splines = r.segments.flatMap(sg => sg.lanes.map(l => l.points)).concat(r.bank || []); buildTrack(); if (window.reloadExtras) window.reloadExtras(); } });
   V.ai.group.visible = false;
   V.scene.add(V.ai.group);
 
@@ -244,6 +244,7 @@ async function loadLevel(force = false) {
       V.templates = {};
       buildProps();
       V.dirtyMarkers = true;
+      if (window.reloadExtras) window.reloadExtras();
     }
     V.key = key;
     V.dirtyMarkers = true;
@@ -1466,6 +1467,21 @@ window.V3D = {
     switchSub(m);
   },
   selectAll() { return selectAll3d(); },
+  // from the Objects list
+  async selectAILine(name) {
+    if (!V.visible) return;
+    if (V.pickMode !== 'ai' || V.allMode) window.V3D.setPickMode('ai');
+    await V.ai.selectByName(LV.data.code, name);
+  },
+  async selectPropAt(moff) {
+    if (!V.visible) return;
+    for (let k = 0; k < 100 && (V.loading || !V.props.children.length); k++) await new Promise(r => setTimeout(r, 100));
+    const o = V.props.children.find(c => c.userData.prop && c.userData.prop.moff === moff);
+    if (!o) return toast('That prop is not loaded in the 3D view yet', true);
+    if (V.pickMode !== 'props' || V.allMode) window.V3D.setPickMode('props');
+    selectProp(o);
+    focusOn(new THREE.Vector3().setFromMatrixPosition(o.matrix), 60);
+  },
   _switch(m) {
     cancelPlacing();
     if (V.selProp) selectProp(null);

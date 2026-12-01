@@ -380,7 +380,8 @@ def main():
             _d = api._p.read(f'{_c}/{_c}.AI', original=True)
             _ai = aifile.parse(_d)
             assert aifile.write(_ai) == _d, _c
-            _rq = aifile.required_names(_elf0, _ai)
+            _rq = aifile.required_names(_elf0, _ai, _c)
+            assert set(_rq) == set(aifile.needed(_c)) & {x['name'] for x in _ai['segments']}, _c
             _cl = aifile.to_client(_ai, _rq)['segments']
             assert aifile.from_client(_ai, _cl, _rq) == _d, _c
             if _rq:
@@ -389,7 +390,34 @@ def main():
                     raise AssertionError(f'{_c}: a needed segment was deleted')
                 except ValueError:
                     pass
+        # only what the game really looks up is needed: PG1 keeps 10 of 12, Key West 1 just 1
+        assert len(aifile.required_names(_elf0, aifile.parse(api._p.read('KW1/KW1.AI', original=True)), 'KW1')) == 1
+        _x = api.level_extras('PG1')
+        assert len(_x['ai']) == 12 and sum(a['required'] for a in _x['ai']) == 10 and len(_x['props']) > 500
+        assert all(len(p['xyz']) == 3 for p in _x['props'])
+        # Level tab (levelmods): music / sky / weapons live in the program, the sun in XXD.PCK;
+        # every level reads the game's own values, swarm ammo is stored / 4 and capped at
+        # what the HUD dial shows, a level revert puts everything back
+        from shstudio import levelmods as _lm
+        for _c, _n in LEVELS:
+            _st = api.level_settings(_c)
+            assert _st['music'] == _st['music_default'] is not None and _st['sky'] == _st['sky_default'] in _lm.SKIES, _c
+            assert not _st['weapons_own'] and _st['weapons'] == _st['weapons_default'], _c
+        assert api.level_music_set('VE1', 15)['settings']['music'] == 15
+        assert api.level_sky_set('VE1', 'mid_dusk.vk')['settings']['sky'] == 'mid_dusk.vk'
+        assert api.level_settings('VE2')['sky'] == 'france_dawn.vk'            # shares VE1's string: untouched
+        _w = dict(api.level_settings('VE1')['weapons'], missile=9, flame=28)
+        _r = api.level_weapons_set('VE1', _w, {'missile': 500, 'gun': 50})
+        assert _r['settings']['ammo']['missile'] == 80 and _r['settings']['ammo']['gun'] == 50, _r['settings']['ammo']
+        assert any(a[0].lower() == 'flamethrower.vk' for a in _r['added'])
+        assert api.level_weapons_set('VE1', dict(_w, gun=-1)).get('error')
+        assert api.level_sun_set('VE1', {'diffuse': [1, 0, 0]})['settings']['sun']['diffuse'] == [1.0, 0.0, 0.0]
+        api.level_revert('VE1', False)
+        _st = api.level_settings('VE1')
+        assert _st['music'] == _st['music_default'] and _st['sky'] == 'france_dawn.vk' and not _st['weapons_own']
+        assert _st['sun'] == _st['sun_default']
         _g = api.ai_lines('PG1')
+        assert _g['why']['ShTrackNode6'] == 'start positions'
         assert len(_g['segments']) == 12 and 'ShTrackNode12' in _g['required']
         _s = _g['segments'][1]
         _s['lanes'][0]['points'] = [[p[0] + 3, p[1], p[2]] for p in _s['lanes'][0]['points']]
@@ -403,7 +431,7 @@ def main():
         # loose edges listed backwards keeps its direction; a new curve becomes a segment
         import tempfile as _tf
         _cur = aifile.parse(api._p.read('PG1/PG1.AI'))
-        _rq = aifile.required_names(_elf0, aifile.parse(api._p.read('PG1/PG1.AI', original=True)))
+        _rq = aifile.required_names(_elf0, aifile.parse(api._p.read('PG1/PG1.AI', original=True)), 'PG1')
         _segs, _rep = aifile.from_obj(aifile.to_obj(_cur), _cur, _rq)
         assert not _rep['updated'] and not _rep['added'], _rep
         _ln = aifile.parse_obj_lines(aifile.to_obj(_cur))

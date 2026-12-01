@@ -147,12 +147,49 @@ def write(ai):
 # ---------------------------------------------------------------- editing
 SEG_RE = re.compile(rb'ShTrackNode[0-9]+')
 
+# The segments the game program really looks up, per level, and what for (tools/segxref.py
+# over SLUS_200.56): the level class (constructor = level setup, initStartPositions,
+# initEntities, placeBarrels), ShPlayer::fixPaths (a switch on the level number), the
+# G-6155 (France 1) and the White Rabbit (Key West 2). A lookup that finds nothing leaves a
+# null the game then uses, so these names must stay; any other segment can go.
+_S, _E, _F, _B = 'level setup', 'level enemies / scripted objects', 'player path fix', 'barrels'
+NEEDED = {
+    'PG1': {1: _S + ', start positions', 2: _F, 3: _E, 4: _E, 5: _E + ', start positions', 6: 'start positions',
+            9: _E + ', ' + _B, 10: _E, 11: 'start positions', 12: _S + ', ' + _E},
+    'PG2': {1: _S + ', start positions', 2: _F, 3: _E, 9: _E + ', ' + _B, 11: 'start positions', 12: _S},
+    'GE1': {1: _S, 25: _E, 31: _S, 107: _E},
+    'GE2': {25: _E, 77: _S, 122: _E},
+    'VE1': {1: _S},
+    'VE2': {16: _F, 19: _F, 36: _F, 37: _F, 52: _S},
+    'KW1': {1: _S},
+    'KW2': {287: _F + ', White Rabbit', 289: _F + ', White Rabbit', 290: 'White Rabbit', 291: 'White Rabbit',
+            293: 'White Rabbit', 305: _S, 318: _S, 328: _S, 346: _S, 347: 'White Rabbit', 348: 'White Rabbit',
+            349: 'White Rabbit', 355: _S, 371: _S, 390: _S, 393: _S, 445: _S},
+    'FR1': {3: 'G-6155', 10: 'G-6155', 13: 'G-6155', 15: 'G-6155', 20: _F, 41: 'G-6155', 44: 'G-6155',
+            45: 'G-6155', 46: 'G-6155', 49: _S + ', ' + _E, 50: _E, 52: 'G-6155', 53: _F},
+    'FR2': {24: _E, 36: _F, 39: _F, 49: _F, 56: _F, 57: _S},
+    'PAN1': {1: _S + ', ' + _E, 2: _F, 3: _F},
+    'PAN2': {19: _S + ', ' + _E},
+    'EN2': {1: _S, **{n: _E for n in (8, 35, 38, 54, 55, 57, 60, 61, 62, 65, 70, 73, 74)}},
+    'MID': {1: _S, 61: 'start positions', 65: 'start positions', 70: _F,
+            **{n: _E for n in (38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 57, 58,
+                               90, 91, 92, 93, 94, 95, 96)}},
+}
 
-def required_names(elf, orig_ai):
-    """Segment names the game program looks up for this level (level classes put start
-    positions, enemies and barrels on them; ShPlayer::fixPaths, the G-6155 and the White
-    Rabbit check them): every ShTrackNode name in the program that the level ships."""
-    used = {m.group().decode() for m in SEG_RE.finditer(elf)}
+
+def needed(code):
+    """{segment name: what the game uses it for} for a level folder."""
+    return {f'ShTrackNode{n}': why for n, why in NEEDED.get(str(code).upper(), {}).items()}
+
+
+def required_names(elf, orig_ai, code=None):
+    """Segment names the game program looks up for this level, of those the level ships.
+    With the level code: the real per-level lookups (NEEDED). Without: every ShTrackNode
+    name in the program (the old, far too wide rule)."""
+    if code is not None and str(code).upper() in NEEDED:
+        used = set(needed(code))
+    else:
+        used = {m.group().decode() for m in SEG_RE.finditer(elf)}
     return [s['name'] for s in orig_ai['segments'] if s['name'] in used]
 
 

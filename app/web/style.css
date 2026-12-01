@@ -153,6 +153,7 @@ table.t td.n input { width: 64px; }
 .legend span { display: inline-flex; align-items: center; gap: 4px; }
 .legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
 #tab-lib { padding: 10px; }
+#tab-lvset { padding: 10px; }
 #tab-lib .row input { flex: 1; }
 .liblist { margin-top: 8px; max-height: none; flex: 1; }
 
@@ -233,3 +234,14 @@ table.t td.n input { width: 64px; }
 .proplist { max-height: 260px; overflow: auto; }
 .proprow button.grow { text-align: left; font-family: var(--mono, monospace); font-size: 11px; }
 .proprow.on button.grow { border-color: var(--accent); }
+
+.filterbox { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 8px; padding: 6px 8px; border-top: 1px solid var(--line); font-size: 12px; }
+.filterbox[hidden] { display: none; }
+.filterbox .chk { display: flex; align-items: center; gap: 5px; cursor: pointer; }
+.filterbox .chk i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; flex: none; }
+.filterbox .row { grid-column: 1 / -1; }
+
+.wgrid { display: grid; grid-template-columns: auto auto auto 1fr; gap: 4px 8px; align-items: center; }
+
+.wsec.flash { animation: shsflash 1.6s ease-out; }
+@keyframes shsflash { 0%, 40% { background: rgba(232,150,70,.25); } 100% { background: transparent; } }

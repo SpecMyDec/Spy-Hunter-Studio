@@ -429,6 +429,16 @@ class Api(MediaMixin):
                 else:
                     self._p.write(ELF, nd)
                 reverted.append(ELF)
+        if self._p.is_modded(ELF):              # music, sky and weapons back to the game's
+            from . import levelmods
+            cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
+            nd = levelmods.restore_level(cur, orig, code)
+            if nd != cur:
+                if nd == orig:
+                    self._p.revert(ELF)
+                else:
+                    self._p.write(ELF, nd)
+                reverted.append(ELF)
         if code in pgcode.LEVEL_CLASS and self._p.is_modded(ELF):
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
             nd = pgcode.npc_restore(pgcode.restore(cur, orig, pgcode.LEVEL_CLASS[code]), orig, code)
@@ -444,6 +454,199 @@ class Api(MediaMixin):
         r = self.level_load(code, mp)
         r['reverted'] = reverted
         return r
+
+    # ------------------------------------------------------------ level settings
+    def _put_file(self, path, data):
+        """Write a disc file (back to the original when it matches), drop cached copies."""
+        if data == self._p.read(path, original=True):
+            if self._p.is_modded(path):
+                self._p.revert(path)
+        else:
+            self._p.write(path, data)
+        self._arc.pop(path.upper(), None)
+        if hasattr(self, '_edits'):
+            self._edits.pop(path.upper(), None)
+
+    def _put_elf(self, nd):
+        cur = self._p.read(ELF)
+        if nd == cur:
+            return False
+        if nd == self._p.read(ELF, original=True):
+            self._p.revert(ELF)
+        else:
+            self._p.write(ELF, nd)
+        return True
+
+    def _level_arcs(self, code):
+        """[(XX.PCK path, XXD.PCK path)] story and 2-player, those on the disc."""
+        names = {n.upper() for n in self._p.list_dir(code)}
+        out = []
+        for mp in ('', 'MP'):
+            a, d = f'{mp}{code}.PCK', f'{mp}{code}D.PCK'
+            if a.upper() in names and d.upper() in names:
+                out.append((f'{code}/{a}', f'{code}/{d}'))
+        return out
+
+    @safe
+    def level_settings(self, code):
+        """Music, sky, sun light and weapons of a level (levelmods.py)."""
+        from . import levelmods as M
+        elf = self._p.read(ELF)
+        orig = self._p.read(ELF, original=True)
+        mi, mo = M.music_get(elf, code), M.music_get(orig, code)
+        sky, sky0 = M.sky_get(elf, code), M.sky_get(orig, code)
+        dp = self._level_arcs(code)[0][1]
+        sun, sun0 = M.sun_get(self._p.read(dp)), M.sun_get(self._p.read(dp, original=True))
+        slots, ammo, own = M.weapons_get(elf, code)
+        return {
+            'music': mi, 'music_default': mo, 'music_list': [n for n, _v in M.MUSIC],
+            'sky': sky, 'sky_default': sky0, 'skies': [[k, v[1]] for k, v in M.SKIES.items()],
+            'sun': sun, 'sun_default': sun0,
+            'weapons': slots, 'ammo': ammo, 'weapons_own': own,
+            'weapons_default': dict(zip([k for k, *_r in M.SLOTS], M.VANILLA[code])),
+            'slots': [[k, label, opts] for k, _off, label, opts in M.SLOTS],
+            'ammo_default': {k: M.vanilla_ammo(code, k, slots.get(k)) for k in M.AMMO},
+        }
+
+    @safe
+    def level_music_set(self, code, idx=None):
+        """The level's music track (index into levelmods.MUSIC; None = the game's)."""
+        from . import levelmods as M
+        orig = self._p.read(ELF, original=True)
+        if idx is not None and M.music_get(orig, code) == int(idx):
+            idx = None
+        self._put_elf(M.music_set(self._p.read(ELF), orig, code, idx))
+        return {'ok': True, 'modded': self._p.modded_files(), 'settings': self.level_settings(code)}
+
+    @safe
+    def level_sky_set(self, code, name=None):
+        """Another level's sky dome for this level (a sky model name from levelmods.SKIES,
+        '' = no sky, None = the game's own): its objects replace this level's in XX.PCK and
+        MPXX.PCK and the level constructor is pointed at its name."""
+        from . import levelmods as M
+        from . import vkstream
+        orig = self._p.read(ELF, original=True)
+        if name is not None and name == M.sky_get(orig, code):
+            name = None
+        if name and name not in M.SKIES:
+            return {'error': f'unknown sky {name}'}
+        is_env = lambda q: M.ENV_PATH in (q.path or '').replace(chr(92), '/')    # noqa: E731
+        for apath, _dp in self._level_arcs(code):
+            pcs, tail = vkstream.split(self._p.read(apath))
+            idx = [i for i, q in enumerate(pcs) if is_env(q)]
+            if not idx:
+                return {'error': f'{apath}: no sky objects found'}
+            if name is None:
+                src = vkstream.split(self._p.read(apath, original=True))[0]
+            elif name == '':
+                src = []
+            else:
+                sc = M.SKIES[name][0]
+                sp = apath.split('/')[-1]
+                sname = (f'MP{sc}.PCK' if sp.upper().startswith('MP') else f'{sc}.PCK')
+                src = vkstream.split(self._p.read(f'{sc}/{sname}', original=True))[0]
+            new = [q for q in src if is_env(q)]
+            if name and not any(q.cls == 'vkModel' for q in new):
+                return {'error': f'{name}: not found in {M.SKIES[name][0]}'}
+            pcs[idx[0]:idx[-1] + 1] = new
+            self._put_file(apath, vkstream.join(pcs, tail))
+        self._put_elf(M.sky_set(self._p.read(ELF), orig, code, name))
+        return {'ok': True, 'modded': self._p.modded_files(), 'settings': self.level_settings(code)}
+
+    @safe
+    def level_sun_set(self, code, sun=None):
+        """The level's sun light (direction, ambient, diffuse, specular; None = the
+        game's), story and 2-player."""
+        from . import levelmods as M
+        for _a, dp in self._level_arcs(code):
+            d = self._p.read(dp)
+            if sun is None:
+                o = self._p.read(dp, original=True)
+                L, L0 = M.sun_offset(d), M.sun_offset(o)
+                d = d[:L] + o[L0:L0 + 72] + d[L + 72:]
+            else:
+                d = M.sun_set(d, sun)
+            self._put_file(dp, d)
+        return {'ok': True, 'modded': self._p.modded_files(), 'settings': self.level_settings(code)}
+
+    @safe
+    def level_weapons_set(self, code, slots=None, ammo=None):
+        """The weapons the player has in this level (slots: {gun, missile, emp, rail, oil,
+        smoke, flame, tracker, scanner: weapon id or -1}; ammo: {slot: amount or None};
+        slots None = the game's). Effects a chosen weapon needs get a count in PFX.TXT and
+        their models (<effect>.vk) are copied in from a level that has them."""
+        from . import levelmods as M
+        from . import props as _props
+        from . import vkstream
+        orig = self._p.read(ELF, original=True)
+        if slots is not None:
+            van = dict(zip([k for k, *_r in M.SLOTS], M.VANILLA[code]))
+            if {k: int(v) for k, v in slots.items()} == van and not any(v is not None for v in (ammo or {}).values()):
+                slots = None
+        if slots is not None:
+            why = M.weapons_check({k: int(v) for k, v in slots.items()})
+            if why:
+                return {'error': why}
+        nd = M.weapons_set(self._p.read(ELF), orig, code, None if slots is None else {k: int(v) for k, v in slots.items()}, ammo)
+        added = []
+        if slots is not None:
+            need = {}
+            for w in slots.values():
+                for name, n in M.WEAPON_PFX.get(int(w), []):
+                    need[name.lower()] = max(need.get(name.lower(), 0), n)
+            for mp in (False, True):
+                files = self._p.level_files(code, mp)
+                if not files.get('pfx'):
+                    continue
+                text = self._p.read_text(files['pfx'])
+                rows = tables.parse_pfx(text)
+                for r in rows:
+                    if r['name'].lower() in need and r['count'] <= 0:
+                        r['count'] = need[r['name'].lower()]
+                self._p.write(files['pfx'], tables.write_pfx(text, rows))
+                # the effect models
+                arc = [x for x in self._level_arcs(code) if x[0].split('/')[-1].upper().startswith('MP') == mp]
+                if not arc:
+                    continue
+                apath, dpath = arc[0]
+                dd, ld = self._p.read(dpath), self._p.read(apath)
+                have = {re.split(r'[\\/]', k.lower())[-1] for k in models.models_in(dd)}
+                for r in rows:
+                    m = r['name'].lower() + '.vk'
+                    if r['count'] <= 0 or m in have:
+                        continue
+                    for c, _n in LEVELS:
+                        pre = 'MP' if mp else ''
+                        try:
+                            sd = self._p.read(f'{c}/{pre}{c}D.PCK', original=True)
+                        except FileNotFoundError:
+                            continue
+                        sm = {re.split(r'[\\/]', k.lower())[-1]: k for k in models.models_in(sd)}
+                        if m in sm:
+                            dd, ld = _props.import_model(dd, ld, sd, self._p.read(f'{c}/{pre}{c}.PCK', original=True), sm[m])
+                            added.append([sm[m], c, 'MP' if mp else 'story'])
+                            have.add(m)
+                            break
+                from . import aitypes
+                dd, _moved = aitypes.fix_order(dd, self._p.read(dpath, original=True))
+                # the weapons' HUD pictures (story only: the 2-player HUD has its own)
+                pcs, tail = vkstream.split(ld)
+                for w in (slots.values() if not mp else ()):
+                    for t in M.WEAPON_HUD.get(int(w), []):
+                        if t.lower() in vkstream.texture_names(pcs):
+                            continue
+                        for c, _n in LEVELS:
+                            try:
+                                if vkstream.copy_texture(pcs, self._p.read(f'{c}/{c}.PCK', original=True), t):
+                                    added.append([t, c, 'MP' if mp else 'story'])
+                                break
+                            except KeyError:
+                                continue
+                ld = vkstream.join(pcs, tail)
+                self._put_file(dpath, dd)
+                self._put_file(apath, ld)
+        self._put_elf(nd)
+        return {'ok': True, 'added': added, 'modded': self._p.modded_files(), 'settings': self.level_settings(code)}
 
     # ------------------------------------------------------------ player car
     def _level_no(self, code):
@@ -543,8 +746,9 @@ class Api(MediaMixin):
         if not path:
             return {'error': f'{code} has no AI file'}
         ai = aifile.parse(self._p.read(path))
-        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)), code)
         r = aifile.to_client(ai, req)
+        r['why'] = {n: w for n, w in aifile.needed(code).items() if n in req}
         r['bank'] = [[[round(p[0], 1), round(p[1], 1), round(p[2], 1)] for p in pts]
                      for name, pts in track.splines(ai['bank'])]
         r['modded'] = self._p.is_modded(path)
@@ -557,7 +761,7 @@ class Api(MediaMixin):
         from . import aifile
         path = self._p.level_files(code, False)['ai']
         cur = aifile.parse(self._p.read(path))
-        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)), code)
         data = aifile.from_client(cur, segments, req)
         if data == self._p.read(path, original=True):
             self._p.revert(path)
@@ -565,6 +769,25 @@ class Api(MediaMixin):
             self._p.write(path, data)
         r = self.ai_lines(code)
         r['modded_files'] = self._p.modded_files()
+        return r
+
+    @safe
+    def ai_delete(self, code, names):
+        """Delete road segments by name (with the links to them). Segments the game
+        program looks up for this level are skipped (the editor hands their names over)."""
+        from . import aifile
+        path = self._p.level_files(code, False)['ai']
+        cur = aifile.parse(self._p.read(path))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)), code)
+        names = set(names)
+        skipped = sorted(n for n in names if n in req)
+        drop = names - set(skipped)
+        segs = [s for s in aifile.to_client(cur, req)['segments'] if s['name'] not in drop]
+        for s in segs:
+            s['next'] = [n for n in s['next'] if n not in drop]
+        r = self.ai_save(code, segs)
+        if isinstance(r, dict) and not r.get('error'):
+            r['deleted'], r['skipped'] = sorted(drop & {s['name'] for s in cur['segments']}), skipped
         return r
 
     @safe
@@ -630,7 +853,7 @@ class Api(MediaMixin):
             text = f.read()
         path = self._p.level_files(code, False)['ai']
         cur = aifile.parse(self._p.read(path))
-        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)))
+        req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)), code)
         ground = aifile.Ground(self._p.read(self._level_pck(code, False)))
         segs, rep = aifile.from_obj(text, cur, req, ground, bool(replace))
         if not rep['updated'] and not rep['added']:
@@ -910,6 +1133,59 @@ class Api(MediaMixin):
                           'tex': typemodels.base(p['tex']).lower() if p['tex'] else ''})
         return {'parts': parts, 'refs': r['refs']}
 
+    def _prop_instances(self, dpath, dd=None, ms=None):
+        """The props the level's *_ext models place: model, matrix, the _ext model, where
+        the matrix sits (moff), render flags, and 'added' (not at a model + position the
+        shipped level has: added from the Library, duplicated or moved)."""
+        from collections import Counter
+        if dd is None:
+            dd = self._p.read(dpath)
+        if ms is None:
+            ms = models.models_in(dd)
+        shipped_refs = Counter()
+        try:
+            od = self._p.read(dpath, original=True)
+            for n0, ob0 in models.models_in(od).items():
+                if n0.lower().endswith('_ext.vk'):
+                    r0 = models.read_model(od, ob0)
+                    for ref in (r0['refs'] if r0 else []):
+                        shipped_refs[(ref['name'].lower(), tuple(round(float(v), 2) for v in np.ravel(ref['m'])[12:15]))] += 1
+        except Exception:      # noqa: BLE001
+            pass
+        instances = []
+        for n, ob in ms.items():
+            if n.lower().endswith('_ext.vk'):
+                r = models.read_model(dd, ob)
+                for ref in (r['refs'] if r else []):     # flags are render bits; every ref is drawn
+                    key = (ref['name'].lower(), tuple(round(float(v), 2) for v in np.ravel(ref['m'])[12:15]))
+                    added = shipped_refs[key] <= 0
+                    if not added:
+                        shipped_refs[key] -= 1
+                    instances.append({'model': ref['name'], 'm': ref['m'], 'ext': n, 'moff': ref['moff'],
+                                      'twin': None, 'flags': ref['flags'], 'added': added})
+        return instances
+
+    @safe
+    def level_extras(self, code, mp=False):
+        """For the Objects list: the level's props (model, position, added) and AI road
+        segments (name, middle point, needed by the game) - light, no model data."""
+        from . import aifile
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        props = [{'model': re.split(r'[\\/]', i['model'])[-1], 'xyz': [round(float(v), 2) for v in np.ravel(i['m'])[12:15]],
+                  'added': i['added'], 'moff': i['moff']} for i in self._prop_instances(dpath)]
+        ai = []
+        path = self._p.level_files(code, mp)['ai']
+        if path:
+            cur = aifile.parse(self._p.read(path))
+            req = set(aifile.required_names(self._p.read(ELF, original=True),
+                                            aifile.parse(self._p.read(path, original=True)), code))
+            for sg in cur['segments']:
+                P = sg['lanes'][0]['points'] if sg['lanes'] else []
+                mid = [round(v, 2) for v in P[len(P) // 2][:3]] if P else [0, 0, 0]
+                ai.append({'name': sg['name'], 'xyz': mid, 'type': sg['type'], 'required': sg['name'] in req,
+                           'points': [[round(p[0], 1), round(p[1], 1)] for p in P[::max(1, len(P) // 40)]] + ([[round(P[-1][0], 1), round(P[-1][1], 1)]] if P else [])})
+        return {'props': props, 'ai': ai}
+
     @safe
     def level_models(self, code, mp=False):
         """Models of the level's XXD.PCK, which model each object Type uses, and the
@@ -927,31 +1203,9 @@ class Api(MediaMixin):
             if t and b.kind in ('AI', 'Target', 'Plane', 'Weapon') and (b.kind, t) not in types:
                 types[(b.kind, t)] = typemodels.resolve(t, b.kind, list(ms), tm)
         need = {n for v in types.values() for n in v}
-        out_models, instances = {}, []
-        # props the shipped level places (model + position): the rest were added here
-        from collections import Counter
-        shipped_refs = Counter()
-        try:
-            od = self._p.read(dpath, original=True)
-            for n0, ob0 in models.models_in(od).items():
-                if n0.lower().endswith('_ext.vk'):
-                    r0 = models.read_model(od, ob0)
-                    for ref in (r0['refs'] if r0 else []):
-                        shipped_refs[(ref['name'].lower(), tuple(round(v, 2) for v in ref['m'][12:15]))] += 1
-        except Exception:      # noqa: BLE001
-            pass
-        for n, ob in ms.items():
-            if n.lower().endswith('_ext.vk'):
-                r = models.read_model(dd, ob)
-                refs = r['refs'] if r else []
-                for ref in refs:     # flags are render bits (0x2/0x4/0x8/0x10); every ref is drawn
-                    key = (ref['name'].lower(), tuple(round(v, 2) for v in ref['m'][12:15]))
-                    added = shipped_refs[key] <= 0
-                    if not added:
-                        shipped_refs[key] -= 1
-                    instances.append({'model': ref['name'], 'm': ref['m'], 'ext': n, 'moff': ref['moff'],
-                                      'twin': None, 'flags': ref['flags'], 'added': added})
-                    need.add(ref['name'])
+        out_models = {}
+        instances = self._prop_instances(dpath, dd, ms)
+        need |= {i['model'] for i in instances}
         for n in need:
             if n in ms:
                 pk = self._model_pack(dd, ms[n])
