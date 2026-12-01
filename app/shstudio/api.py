@@ -433,6 +433,11 @@ class Api(MediaMixin):
         if code == MISSION and self._p.mission_on():
             self._p.write(f'{MISSION}/OBJECTS.TXT', self._blank_mission())
             self._sync_mission_sky()
+        _ob = dict(self._p.settings.get('objectives') or {})
+        if code in _ob:                          # the level's own objectives list goes too
+            del _ob[code]
+            self._p.set('objectives', _ob)
+            reverted.append('objectives')
         if self._p.is_modded(ELF) and code != MISSION:   # music, sky and weapons back to the game's
             from . import levelmods
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
@@ -517,6 +522,65 @@ class Api(MediaMixin):
             'ammo_default': {k: M.vanilla_ammo(code, k, slots.get(k)) for k in M.AMMO},
         }
 
+    # ------------------------------------------------------------ objectives per level
+    @safe
+    def objectives_get(self, code):
+        """Every objective the level can use (objectives.py), with this level's choice."""
+        from . import objectives as O
+        elf = self._p.read(ELF)
+        allv = dict(self._p.settings.get('objectives') or {})
+        saved = allv.get(code)
+        rows = O.catalog_for(elf, code)
+        chosen = {r['key']: r for r in (saved or O.default_rows(code))}
+        for r in rows:
+            c = chosen.get(r['key'])
+            r['enabled'] = bool(c)
+            r['order'] = c['order'] if c else -1
+            for k in ('id', 'need', 'text'):
+                if c and c.get(k) is not None:
+                    r['my_' + k] = c[k]
+        # ids this level's own script counts: an objective from elsewhere on the same id is
+        # counted twice
+        own_ids = {}
+        for k in O.own_list(code):
+            for v in O._ids_of(O.BY_KEY[k]):
+                own_ids.setdefault(v, O.text_of(elf, k))
+        warn = []
+        for r in rows:
+            if r['enabled'] and not r['own'] and r['ids']:
+                lo, hi = r['ids']
+                d = (r.get('my_id') - lo) if r.get('my_id') is not None else 0
+                hit = sorted({own_ids[v] for v in range(lo + d, hi + d + 1) if v in own_ids})
+                if hit:
+                    rng = f'{lo + d}-{hi + d}' if hi > lo else f'{lo + d}'
+                    warn.append(f'{r["text"]}: Objective {rng} is also used by this level\'s own "{hit[0]}"')
+        try:
+            used = O.used_bytes({c: v for c, v in allv.items() if c != code} | ({code: saved} if saved else {}))
+        except ValueError:
+            used = O.DATA_SIZE
+        return {'code': code, 'rows': rows, 'customized': saved is not None, 'max': O.MAX_SLOTS,
+                'warnings': warn, 'used': used, 'room': O.DATA_SIZE,
+                'kill_ids': 'Kills send 0-14, 35-44, 85-149 (100-129 also open doors), EMP 240-244'}
+
+    @safe
+    def objectives_set(self, code, rows=None):
+        """rows: [{key, order, id?, need?, text?}] of the ticked objectives; None (or the
+        level's own list unchanged) = the game's objectives."""
+        from . import objectives as O
+        allv = dict(self._p.settings.get('objectives') or {})
+        if rows is None:
+            allv.pop(code, None)
+        else:
+            rows = O.normalize(code, rows)
+            if code != MISSION and O.is_default(code, rows):
+                allv.pop(code, None)
+            else:
+                test = dict(allv, **{code: rows})
+                O.used_bytes(test)                    # raises when it does not fit
+                allv[code] = rows
+        self._p.set('objectives', allv)
+        return self.objectives_get(code)
+
     @safe
     def level_music_set(self, code, idx=None):
         """The level's music track (index into levelmods.MUSIC; None = the game's)."""
@@ -543,12 +607,22 @@ class Api(MediaMixin):
         for apath, _dp in self._level_arcs(code):
             pcs, tail = vkstream.split(self._p.read(apath))
             idx = [i for i, q in enumerate(pcs) if is_env(q)]
+            opcs = vkstream.split(self._p.read(apath, original=True))[0]
             if not idx:
-                return {'error': f'{apath}: no sky objects found'}
+                # none left (1.12-1.14 took them out for "no sky"): they go back where the
+                # game's archive has them - after the object that comes before them there
+                oi = next((i for i, q in enumerate(opcs) if is_env(q)), None)
+                at = len(pcs) - 1
+                if oi:
+                    prev = (opcs[oi - 1].cls, opcs[oi - 1].path)
+                    at = next((i + 1 for i, q in enumerate(pcs) if (q.cls, q.path) == prev), at)
+                idx = [at, at - 1]                     # an empty slice at 'at'
             if name is None:
-                src = vkstream.split(self._p.read(apath, original=True))[0]
+                src = opcs
             elif name == '':
-                src = []
+                # no sky: the program asks for none; the sky objects stay in the archive (as
+                # they are), so another sky can be picked again later
+                src = pcs[idx[0]:idx[-1] + 1] if idx[-1] >= idx[0] else opcs
             else:
                 sc = M.SKIES[name][0]
                 sp = apath.split('/')[-1]
@@ -557,7 +631,7 @@ class Api(MediaMixin):
             new = [q for q in src if is_env(q)]
             if name and not any(q.cls == 'vkModel' for q in new):
                 return {'error': f'{name}: not found in {M.SKIES[name][0]}'}
-            pcs[idx[0]:idx[-1] + 1] = new
+            pcs[idx[0]:max(idx[0], idx[-1] + 1)] = new
             self._put_file(apath, vkstream.join(pcs, tail))
         self._put_elf(M.sky_set(self._p.read(ELF), orig, code, name))
         if code == 'KW1':
@@ -1343,8 +1417,13 @@ class Api(MediaMixin):
                 pk = self._model_pack(dd, ms[n])
                 if pk and pk['parts']:
                     out_models[n] = pk
-        # sky dome: the vkModel inside the level's world archive
-        for ob in vk.objects(ld):
+        # sky dome: the vkModel inside the level's world archive (none when "No sky" is picked)
+        try:
+            from . import levelmods as _lm
+            no_sky = _lm.sky_get(self._p.read(ELF), 'KW1' if code == MISSION else code) == ''
+        except Exception:      # noqa: BLE001
+            no_sky = False
+        for ob in ([] if no_sky else vk.objects(ld)):
             if ob.cls == 'vkModel':
                 sky = self._model_pack(ld, ob)
                 if sky and sky['parts']:
@@ -1372,6 +1451,24 @@ class Api(MediaMixin):
             _st.pack_into('<16f', d, off, *new.astype(np.float32).ravel().tolist())
         self._p.write(dpath, bytes(d))
         return {'ok': True, 'modded': self._p.modded_files()}
+
+    @safe
+    def prop_transform_many(self, code, mp, items):
+        """prop_transform for several props in one write: items = [[moff, twin, matrix], ...],
+        each with its own world-space change (a group moved, turned or scaled together)."""
+        import struct as _st
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        d = bytearray(self._p.read(dpath))
+        S = np.diag([1.0, 1.0, -1.0, 1.0])
+        for moff, twin, matrix in items:
+            W = np.asarray(matrix, np.float64).reshape(4, 4)
+            for off, Wk in ((int(moff), W), (int(twin) if twin is not None else None, S @ W @ S)):
+                if off is None:
+                    continue
+                cur = np.array(_st.unpack_from('<16f', d, off), np.float64).reshape(4, 4)
+                _st.pack_into('<16f', d, off, *(cur @ Wk).astype(np.float32).ravel().tolist())
+        self._p.write(dpath, bytes(d))
+        return {'ok': True, 'n': len(items), 'modded': self._p.modded_files()}
 
     @safe
     def level_water(self, code, mp=False):

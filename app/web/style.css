@@ -245,3 +245,6 @@ table.t td.n input { width: 64px; }
 
 .wsec.flash { animation: shsflash 1.6s ease-out; }
 @keyframes shsflash { 0%, 40% { background: rgba(232,150,70,.25); } 100% { background: transparent; } }
+
+.objgrid { display: grid; grid-template-columns: 22px 50px 1fr 96px 58px; gap: 4px 6px; align-items: center; }
+.objgrid input[type=checkbox] { margin: 0; }

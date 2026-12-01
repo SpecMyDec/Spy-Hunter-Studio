@@ -392,7 +392,7 @@ def _code():
     a.addiu('sp', 'sp', 0x40)
 
     code = a.assemble()
-    assert len(code) <= CODE_CAVE_SIZE, len(code)
+    assert len(code) <= CODE_CAVE_SIZE - 0x800, len(code)      # the last 2 KB: objectives.py
     labels = dict(a.labels)
     labels.update(D)
     return _data(), code + bytes(CODE_CAVE_SIZE - len(code)), labels

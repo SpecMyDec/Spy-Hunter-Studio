@@ -403,8 +403,22 @@ function selectExtra(x, center = true, mode = 'single') {
   renderObjList(); renderEditor(); updateSelInfo(); drawMap();
   if (e && window.V3D && V3D.isVisible() && center) {
     if (x.type === 'ai') V3D.selectAILine(e.name); else V3D.selectPropAt(e.moff);
+  } else if (x.type === 'prop' && window.V3D && V3D.isVisible() && V3D.selectPropsAt) {
+    V3D.selectPropsAt([...LV.xmulti]);          // the same props picked in the 3D view, to move together
   }
 }
+/* The 3D view picked props (or none): the Objects list follows. */
+window.syncPropSel = moffs => {
+  if (!LV.data) return;
+  if (!moffs.length) {
+    if (!LV.xsel || LV.xsel.type !== 'prop') return;
+    LV.xsel = null; LV.xmulti = new Set(); LV.xanchor = null;
+  } else {
+    LV.sel = -1; LV.multi = new Set();
+    LV.xmulti = new Set(moffs); LV.xsel = { type: 'prop', key: moffs[moffs.length - 1] }; LV.xanchor = LV.xsel.key;
+  }
+  renderObjList(); renderEditor(); updateSelInfo(); drawMap();
+};
 async function deleteExtras() {
   const type = LV.xsel.type, keys = [...LV.xmulti];
   if (type === 'ai') {
@@ -439,11 +453,11 @@ function renderExtraEditor(box) {
       el('button', { class: 'danger', onclick: deleteExtras }, 'Delete all (Del)'),
       el('span', { class: 'dim small' }, x.type === 'ai'
         ? (needed ? `${needed} of them the game needs: those stay when you delete.` : 'Their links go with them.')
-        : 'Ctrl+click adds or removes one, Shift+click selects everything listed between.')));
+        : 'Ctrl+click adds or removes one, Shift+click selects everything listed between. In the 3D view they are picked too: G move / R rotate / Shift+S scale them together.')));
   }
   const go3d = async () => {
     if (!V3D.isVisible()) { $$('#lvView button').forEach(b => b.classList.toggle('on', b.dataset.v === '3d')); await V3D.show(true); }
-    if (x.type === 'ai') V3D.selectAILine(e.name); else V3D.selectPropAt(e.moff);
+    if (x.type === 'ai') V3D.selectAILine(e.name); else if (LV.xmulti.size > 1) V3D.selectPropsAt([...LV.xmulti]); else V3D.selectPropAt(e.moff);
   };
   if (x.type === 'ai') {
     box.append(el('h3', {}, 'AI line', el('span', { class: 'dim' }, '  ' + e.name)));
@@ -530,7 +544,7 @@ async function renderLevelSettings(force = false) {
     toast('Copying the sky…');
     await apply('level_sky_set', ss.value === S.sky_default ? null : ss.value);
     toast(ss.value ? 'Sky changed' : 'Sky removed');
-    if (window.V3D && V3D.isVisible()) V3D.levelChanged();
+    if (window.V3D && V3D.isVisible()) V3D.skyChanged();      // the camera stays where it is
   };
   box.append(sec('Sky', el('div', { class: 'row gap' }, ss),
     el('p', { class: 'hint' }, `Another level's sky dome, copied into this level${story ? ' (story and 2-player archives)' : ''}. Its textures can then be replaced on the Textures page like any other.`)));
@@ -575,6 +589,9 @@ async function renderLevelSettings(force = false) {
     el('div', { class: 'row gap' }, el('button', { disabled: !sunMod, onclick: async () => { await apply('level_sun_set', null); toast('Sun back to the game\u2019s'); } }, 'Game default')),
     el('p', { class: 'hint' }, 'Lights the cars, props and targets. The road and buildings have their lighting baked into their vertex colours, so the sun does not change them. Shade = the light on the sides facing away from the sun. Strength above 1 may wash colours out.')));
 
+  const objBox = el('div', {});
+  box.append(objBox);
+  renderObjectives(objBox, code);
   if (S.mission) { box.append(el('p', { class: 'hint' }, 'The sun is saved straight away.')); return; }
   // weapons
   const W = { ...S.weapons }, A = { ...S.ammo };
@@ -610,6 +627,78 @@ async function renderLevelSettings(force = false) {
       el('button', { disabled: !S.weapons_own, onclick: async () => { await apply('level_weapons_set', null, null); toast('Weapons back to the game\u2019s'); } }, 'Game default')),
     el('p', { class: 'hint' }, 'Ammo can be lowered, not raised: the HUD’s ammo dial is sized for the game’s amount. Keep the machine gun and at least one of oil, smoke and flame: the weapon switch needs one of each. A weapon the level never had brings its effects along (their counts on the Effects tab, their models copied from a level that has them).')));
   box.append(el('p', { class: 'hint' }, 'Each change here is saved straight away. Revert level puts all of it back.'));
+}
+
+/* Objectives per level (objectives.py): every objective of the game with a tick, its number
+   (1 = the primary one) and, for objectives from other levels, the Objective value its
+   objects use and how many it takes. */
+async function renderObjectives(box, code) {
+  const r = await call('objectives_get', code);
+  if (!r || r.error || !LV.data || LV.data.code !== code) return;
+  const rows = r.rows.map(x => ({ ...x }));
+  box.innerHTML = '';
+  const grid = el('div', { class: 'objgrid' });
+  const draw = () => {
+    grid.innerHTML = '';
+    grid.append(el('span', { class: 'small dim' }, 'On'), el('span', { class: 'small dim' }, '#'), el('span', { class: 'small dim' }, 'Objective'),
+      el('span', { class: 'small dim', title: 'The Objective value the objects (Target, AI, SatCom, Waypoint) carry in the Objects list' }, 'Objects use'),
+      el('span', { class: 'small dim', title: 'How many it takes (count) or how many hits fail it (avoid)' }, 'Count'));
+    const on = rows.filter(x => x.enabled).sort((a, b) => a.order - b.order);
+    for (const x of rows) {
+      const cb = el('input', { type: 'checkbox' });
+      cb.checked = x.enabled;
+      cb.onchange = () => {
+        x.enabled = cb.checked;
+        if (x.enabled) x.order = Math.max(0, ...rows.filter(y => y.enabled && y !== x).map(y => y.order)) + 1;
+        else x.order = -1;
+        draw();
+      };
+      const num = el('input', { type: 'number', min: 1, max: r.max, value: x.enabled ? x.order : '', disabled: !x.enabled, style: 'width:44px',
+        title: '1 = the primary objective (needed to pass the mission); the others are secondary' });
+      num.onchange = () => { x.order = +num.value || 99; };
+      let name = el('span', { class: 'small' + (x.enabled ? '' : ' dim'), title: x.note || '' }, x.text,
+        x.own ? el('span', { class: 'badge', style: 'margin-left:6px' }, 'own') : null,
+        !x.generic ? el('span', { class: 'badge', style: 'margin-left:6px', title: 'Runs on this level’s own script' }, 'script') : null);
+      if (x.custom_text || (x.enabled && !x.own)) {
+        const t = el('input', { value: x.my_text || (x.custom_text ? x.text : ''), placeholder: x.custom_text ? x.text : 'own text (optional)', maxlength: 60,
+          style: 'width:100%', title: 'The text on the briefing and pause screens (English only; empty = the game’s text in every language)' });
+        t.onchange = () => { x.my_text = t.value.trim().toUpperCase(); };
+        name = el('div', {}, name, x.enabled ? t : null);
+      }
+      let ids = el('span', { class: 'small dim' }, x.ids ? (x.ids[0] === x.ids[1] ? `${x.ids[0]}` : `${x.ids[0]}-${x.ids[1]}`) : 'script');
+      if (!x.own && x.edit && x.enabled) {
+        const lo = x.my_id ?? x.ids[0];
+        const inp = el('input', { type: 'number', min: x.edit === 'emp' ? 240 : 0, max: x.edit === 'emp' ? 244 : 65000, value: lo, style: 'width:64px',
+          title: x.ids[1] > x.ids[0] ? `A range of ${x.ids[1] - x.ids[0] + 1} values starting here` : 'The Objective value' });
+        inp.onchange = () => { x.my_id = +inp.value; };
+        ids = el('span', {}, inp, x.ids[1] > x.ids[0] ? el('span', { class: 'small dim' }, ` to +${x.ids[1] - x.ids[0]}`) : null);
+      }
+      let need = el('span', { class: 'small dim' }, x.generic ? String(x.need) : '');
+      if (!x.own && x.generic && x.kind !== 'reach' && x.enabled) {
+        const inp = el('input', { type: 'number', min: 1, max: 99, value: x.my_need ?? x.need, style: 'width:52px' });
+        inp.onchange = () => { x.my_need = +inp.value; };
+        need = inp;
+      }
+      grid.append(cb, num, name, ids, need);
+    }
+    if (!on.length) grid.append(el('span', {}), el('span', {}), el('span', { class: 'small dim' }, 'Nothing ticked: tick at least one'), el('span', {}), el('span', {}));
+  };
+  draw();
+  const save = async rowsOut => {
+    try {
+      const res = await call('objectives_set', code, rowsOut);
+      if (res && !res.error) { refreshState(); renderObjectives(box, code); toast(res.customized ? 'Objectives saved (they go on the disc when you build it)' : 'The game’s objectives'); }
+    } catch (e) { /* toast shown */ }
+  };
+  box.append(el('div', { class: 'wsec' }, el('h4', {}, 'Objectives' + (r.customized ? ' (changed)' : '')),
+    el('p', { class: 'small dim' }, 'Tick the objectives this level has and number them: 1 is the primary objective (needed to pass), the rest are secondary. Up to ' + r.max + '.'),
+    grid,
+    r.warnings.length ? el('div', {}, ...r.warnings.map(w => el('p', { class: 'small', style: 'color:#e5a03a' }, '⚠ ' + w))) : null,
+    el('div', { class: 'row gap', style: 'margin-top:6px' },
+      el('button', { class: 'primary', onclick: () => save(rows.filter(x => x.enabled).map(x => ({ key: x.key, order: x.order, id: x.my_id ?? null, need: x.my_need ?? null, text: x.my_text || null }))) }, 'Save objectives'),
+      el('button', { disabled: !r.customized, onclick: () => save(null) }, 'Game’s objectives')),
+    el('p', { class: 'hint' }, 'Objectives from other levels count the objects of this level that carry their Objective value (set it in the Objects list: Target, AI, SatCom or Waypoint). ' + r.kill_ids + '; Waypoints and SatComs can use any value. Tracker and EMP objectives need that weapon (Weapons below). Objectives marked script run on their own level’s program and only work there; switched-off ones of this level stop counting, but their level script (timers, doors) still runs.'),
+    el('p', { class: 'hint' }, 'The game’s save keeps each level’s ticks by number, so an old save shows its old ticks against the new list and the agent points (which open levels) change with the number of objectives: test with a new profile.')));
 }
 
 function blockColor(b) {
@@ -1005,6 +1094,11 @@ function setupMap() {
   window.addEventListener('keydown', e => {
     if (!$('#page-levels').classList.contains('active')) return;
     if (['INPUT', 'SELECT', 'TEXTAREA'].includes(document.activeElement.tagName)) return;
+    if (e.key === 'Delete' && window.V3D && V3D.hasPropSel && V3D.hasPropSel()) {      // props picked in the 3D view
+      e.preventDefault();
+      if (!V3D.handlesKey()) V3D.deleteProps();
+      return;
+    }
     if (e.key === 'Delete' && LV.sel >= 0) { deleteSel(); e.preventDefault(); }
     else if (e.key === 'Delete' && LV.xsel && LV.xmulti.size && !(window.V3D && V3D.handlesKey())) { deleteExtras(); e.preventDefault(); }
     if ((e.key === 'd' || e.key === 'D') && e.ctrlKey) { duplicateSel(); e.preventDefault(); }

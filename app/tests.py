@@ -398,6 +398,14 @@ def main():
         _x = api.level_extras('PG1')
         assert len(_x['ai']) == 12 and sum(a['required'] for a in _x['ai']) == 10 and len(_x['props']) > 500
         assert all(len(p['xyz']) == 3 for p in _x['props'])
+        # several props moved together in one write (each its own world change)
+        _pp = _x['props'][:2]
+        _T = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [10, -5, 2, 1]]
+        api.prop_transform_many('PG1', False, [[q['moff'], None, _T] for q in _pp])
+        _y = {q['moff']: q['xyz'] for q in api.level_extras('PG1')['props']}
+        for q in _pp:
+            assert all(abs(_y[q['moff']][k] - q['xyz'][k] - (10, -5, 2)[k]) < 1e-3 for k in range(3)), (q, _y[q['moff']])
+        api.level_revert('PG1', False)
         # Level tab (levelmods): music / sky / weapons live in the program, the sun in XXD.PCK;
         # every level reads the game's own values, swarm ammo is stored / 4 and capped at
         # what the HUD dial shows, a level revert puts everything back
@@ -416,6 +424,20 @@ def main():
         assert api.level_weapons_set('VE1', dict(_w, gun=-1)).get('error')
         assert api.level_sun_set('VE1', {'diffuse': [1, 0, 0]})['settings']['sun']['diffuse'] == [1.0, 0.0, 0.0]
         api.level_revert('VE1', False)
+        # "No sky" keeps the sky objects (another sky can be picked later); a level whose sky
+        # objects an older version took out gets them back where the game has them
+        from shstudio import vkstream as _vs
+        _env = lambda q: _lm.ENV_PATH in (q.path or '').replace(chr(92), '/')    # noqa: E731
+        assert api.level_sky_set('PAN2', '')['settings']['sky'] == ''
+        assert any(_env(q) for q in _vs.split(api._p.read('PAN2/PAN2.PCK'))[0])
+        for _a in ('PAN2/PAN2.PCK', 'PAN2/MPPAN2.PCK'):
+            _pc, _tl = _vs.split(api._p.read(_a))
+            api._p.write(_a, _vs.join([q for q in _pc if not _env(q)], _tl))
+        assert api.level_sky_set('PAN2', 'mid_dusk.vk')['settings']['sky'] == 'mid_dusk.vk'
+        assert not api.level_models('PAN2').get('error')
+        api.level_sky_set('PAN2', None)
+        assert api._p.read('PAN2/PAN2.PCK') == api._p.read('PAN2/PAN2.PCK', original=True)
+        api.level_revert('PAN2', False)
         _st = api.level_settings('VE1')
         assert _st['music'] == _st['music_default'] and _st['sky'] == 'france_dawn.vk' and not _st['weapons_own']
         assert _st['sun'] == _st['sun_default']
@@ -541,6 +563,33 @@ def main():
         _f = _ot.game_order('Target', [['Type', 'X'], ['XYZ', '1 2 3'], ['TrigXYZ', '4 5 6'], ['Enabled', '1'],
                                        ['HPR', '0 0 0'], ['Objective', '7']])
         assert [k for k, v in _f] == ['Type', 'XYZ', 'HPR', 'Objective', 'Enabled', 'TrigXYZ'], _f
+        # objectives per level: every level lists its own objectives in game order (the game's
+        # counts), the patch builds for a level and the 15th mission, a level's own list
+        # unchanged is no change, and too many is refused
+        from shstudio import objectives as _ob, newslot as _ns
+        _elf = api._p.read('SLUS_200.56', original=True)
+        _cnt = {'PG1': 7, 'PG2': 7, 'GE2': 5, 'FR2': 6}
+        for _c, _n in LEVELS:
+            assert len(_ob.own_list(_c)) == _cnt.get(_c, 4), _c
+            assert all(_ob.text_of(_elf, k) for k in _ob.own_list(_c))
+        assert _ob.text_of(_elf, 'dragonfly') == 'DESTROY "DRAGONFLY" HELICOPTER'
+        assert _ob.patch(_elf, _elf, {'GE1': _ob.default_rows('GE1')}) == _elf
+        _rows = [{'key': 'satcoms', 'order': 1}, {'key': 'barrels', 'order': 2}, {'key': 'custom_gate', 'order': 3, 'id': 60}]
+        _p2 = _ob.patch(_elf, _elf, {'GE1': _rows, 'TEST': _rows}, _ns._build(_elf, {}, '')[1])
+        assert _p2 != _elf and len(_p2) == len(_elf)
+        _R = _ob._records('GE1', _ob.normalize('GE1', _rows), None)
+        assert _R['map'][2] == 0 and _R['map'][0] == 0xff and [s for s, _ in _R['table']] == [1, 2]
+        try:
+            _ob.normalize('GE1', [{'key': 'escape', 'order': 1}])
+            raise AssertionError('a scripted objective of another level was taken')
+        except ValueError:
+            pass
+        _r = api.objectives_set('KW1', [{'key': 'control_towers', 'order': 1}, {'key': 'scuds', 'order': 2, 'id': 10, 'need': 2}])
+        assert _r['customized'] and not _r['warnings'] and len([x for x in _r['rows'] if x['enabled']]) == 2
+        assert api.objectives_set('KW1', [{'key': 'control_towers', 'order': 1}, {'key': 'scuds', 'order': 2, 'id': 25}])['warnings']
+        assert not api.objectives_set('KW1', _ob.default_rows('KW1'))['customized']
+        assert api.objectives_set('KW1', [{'key': 'custom_destroy', 'order': k} for k in range(9)]).get('error')
+        api.objectives_set('KW1', None)
         for _of in ('PG1/OBJECTS.TXT', 'GE1/OBJECTS.TXT', 'EN2/OBJECTS2.TXT'):
             for _b in _ot.parse(api._p.read_text(_of, original=True)).blocks:
                 assert _ot.game_order(_b.kind, _b.fields) == _b.fields, (_of, _b.kind, _b.fields)

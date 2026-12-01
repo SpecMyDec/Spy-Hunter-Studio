@@ -243,6 +243,17 @@ class Project:
                 if fixed is not repl[rel]:
                     repl[rel] = fixed
                     self.write(rel, fixed)
+        obj = {c: r for c, r in (self.settings.get('objectives') or {}).items() if c != MISSION or self.mission_on()}
+        if obj:
+            # objectives per level (objectives.py), patched into the built disc from the settings
+            from . import newslot, objectives
+            orig = self.read('SLUS_200.56', original=True)
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            new = objectives.patch(elf, orig, obj, newslot._build(orig, {}, '')[1] if self.mission_on() else None)
+            if new is not elf:
+                repl['SLUS_200.56'] = new
+                if progress:
+                    progress(f'Objectives: own lists for {", ".join(sorted(obj))}')
         am = self.audio_mods()
         if am:
             from . import audio

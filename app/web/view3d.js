@@ -109,8 +109,7 @@ function onKey(e) {
   if (e.ctrlKey && k === 'v' && surf) { mine(); pasteClip(); return; }
   if (e.ctrlKey && k === 'd' && surf) { mine(); if (V.sel.size) worldEdit('duplicate', { ids: [...V.sel.keys()], offset: [10, 0, 0] }); return; }
   if (k === 'delete' && surf) { mine(); deleteSel(); return; }
-  if (V.pickMode === 'props' && V.propSel && V.propSel.size > 1 && k === 'delete') { mine(); deleteManyProps(); return; }
-  if (V.pickMode === 'props' && V.selProp && k === 'delete') { mine(); deleteProp(); return; }
+  if (V.pickMode === 'props' && V.propSel && V.propSel.size && k === 'delete') { mine(); deletePropSelection(); return; }
   if (V.pickMode === 'props' && V.selProp && e.ctrlKey && k === 'd') { mine(); duplicateProp(); return; }
   if (k === 'escape') { mine(); if (V.placing) cancelPlacing(); else if (surf) { clearSurfaceSel(); renderWorldTab(); } else V.gizmo.detach(); return; }
   if (k === 'enter' && V.placing) { mine(); commitPlacing(); return; }
@@ -583,14 +582,69 @@ function selectProp(o) {
   clearPropBoxes();
   V.propSel = new Set(o ? [o] : []);
   V.selProp = o;
+  syncPropList();
   if (!o) { V.gizmo.detach(); renderWorldTab(); return; }
-  const p = new THREE.Vector3(), q = new THREE.Quaternion(), s = new THREE.Vector3();
-  o.matrix.decompose(p, q, s);
-  V.gizmoTarget.position.copy(p); V.gizmoTarget.quaternion.copy(q); V.gizmoTarget.scale.copy(s);
-  V.gizmo.attach(V.gizmoTarget);
+  attachPropGizmo();
   V.propBox = new THREE.BoxHelper(o, 0xffd23f); V.propBox.material.depthTest = false; V.propBox.renderOrder = 10;
   V.scene.add(V.propBox);
   renderWorldTab();
+}
+/* The gizmo for the selected props: at their centre, on the world axes (not a prop's own
+   turn), so one or many props move, turn and scale together. */
+function propCentre() {
+  const c = new THREE.Vector3(); let n = 0;
+  for (const o of V.propSel || []) { c.add(new THREE.Vector3().setFromMatrixPosition(o.matrix)); n++; }
+  return n ? c.multiplyScalar(1 / n) : c;
+}
+function attachPropGizmo() {
+  if (!V.propSel || !V.propSel.size) { V.gizmo.detach(); return; }
+  V.gizmoTarget.position.copy(propCentre());
+  V.gizmoTarget.quaternion.identity(); V.gizmoTarget.scale.set(1, 1, 1);
+  V.gizmoTarget.updateMatrixWorld();
+  V.gizmo.attach(V.gizmoTarget);
+}
+/* A prop's matrix now, from its matrix when the drag began. Move and turn: the gizmo's change
+   about the centre. Scale: the positions spread from the centre and every prop grows along
+   its own axes (so a turned prop is not skewed). */
+function propDragMatrix(m0) {
+  const G = V.gizmoTarget; G.updateMatrixWorld();
+  if (V.gizmo.mode === 'scale') {
+    const c = new THREE.Vector3().setFromMatrixPosition(V.M0);
+    const p = new THREE.Vector3().setFromMatrixPosition(m0).sub(c).multiply(G.scale).add(c);
+    return m0.clone().multiply(new THREE.Matrix4().makeScale(G.scale.x, G.scale.y, G.scale.z)).setPosition(p);
+  }
+  return G.matrixWorld.clone().multiply(V.M0.clone().invert()).multiply(m0);
+}
+async function commitProps() {
+  const M0 = V.propM0; V.propM0 = null;
+  if (!M0) return;
+  const items = [];
+  for (const [o, m0] of M0) {
+    const W = o.matrix.clone().multiply(m0.clone().invert());
+    items.push([o.userData.prop.moff, o.userData.prop.twin ?? null, rowsOf(W)]);
+  }
+  try {
+    await call('prop_transform_many', LV.data.code, LV.data.mp, items);
+  } catch (e) {      // not saved: put them back
+    for (const [o, m0] of M0) { o.matrix.copy(m0); o.updateMatrixWorld(true); }
+  }
+  for (const o of M0.keys()) o.userData.prop.m = rowsOf(o.matrix);
+  attachPropGizmo(); updatePropBoxes();
+  refreshState(); renderWorldTab();
+  if (window.reloadExtras) window.reloadExtras();       // the Objects list shows the new places
+  toast(items.length > 1 ? `${items.length} props moved (saved)` : 'Prop moved (saved)');
+}
+function updatePropBoxes() {
+  if (V.propBox) V.propBox.update();
+  for (const b of V.propBoxes || []) b.update();
+}
+/* The Objects list shows the same props as selected (and forgets deleted ones). */
+function syncPropList() {
+  if (window.syncPropSel) window.syncPropSel([...(V.propSel || [])].map(o => o.userData.prop.moff));
+}
+async function deletePropSelection() {
+  if (V.propSel && V.propSel.size > 1) return deleteManyProps();
+  if (V.selProp) return deleteProp();
 }
 /* Props added here (from the Library, duplicated, or moved): not where the shipped level
    has them. A list to find, select and delete them. */
@@ -641,7 +695,17 @@ function hideProp() {
 async function deleteProp() {
   const o = V.selProp; if (!o) return;
   const inst = o.userData.prop;
-  await call('prop_delete', LV.data.code, LV.data.mp, inst.moff);
+  const r = await API.prop_delete(LV.data.code, LV.data.mp, inst.moff);
+  if (r && r.error) {
+    // props inside groups cannot be taken out of the list: shrink it to nothing instead
+    const p = new THREE.Vector3().setFromMatrixPosition(o.matrix);
+    const W = new THREE.Matrix4().makeTranslation(p.x, p.y, p.z).multiply(new THREE.Matrix4().makeScale(0.001, 0.001, 0.001)).multiply(new THREE.Matrix4().makeTranslation(-p.x, -p.y, -p.z));
+    await call('prop_transform', LV.data.code, LV.data.mp, inst.moff, inst.twin, rowsOf(W));
+    o.matrix.premultiply(W); o.updateMatrixWorld(true); inst.m = rowsOf(o.matrix);
+    selectProp(null); refreshState();
+    toast('That prop is part of a group and cannot be removed from it, so it was hidden (shrunk to nothing) instead');
+    return;
+  }
   selectProp(null); await loadLevel(true); refreshState(); renderWorldTab();
   toast('Prop deleted');
 }
@@ -729,12 +793,15 @@ function clearPropBoxes() {
 function showPropSel() {
   clearPropBoxes();
   V.gizmo.detach();
-  if (V.propSel.size === 1) { selectProp([...V.propSel][0]); return; }
+  if (V.propSel.size <= 1) { selectProp([...V.propSel][0] || null); return; }
+  if (V.propBox) { V.scene.remove(V.propBox); V.propBox = null; }
   V.selProp = null;
   for (const o of V.propSel) {
     const b = new THREE.BoxHelper(o, 0xffd23f); b.material.depthTest = false; b.renderOrder = 10;
     V.scene.add(b); V.propBoxes.push(b);
   }
+  attachPropGizmo();
+  syncPropList();
   renderWorldTab();
 }
 async function deleteManyProps() {
@@ -838,14 +905,10 @@ function groundZ(x, y, fromZ) {
 }
 function onGizmoDrag(start) {
   if (V.placing) return;
-  if (V.pickMode === 'props' && V.selProp) {
+  if (V.pickMode === 'props' && V.propSel && V.propSel.size) {
     V.gizmoTarget.updateMatrixWorld();
-    if (start) { V.M0 = V.gizmoTarget.matrixWorld.clone(); V.propM0 = V.selProp.matrix.clone(); }
-    else if (V.M0) {
-      const W = V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert());
-      V.M0 = null;
-      commitProp(W).then(() => toast('Prop moved (saved)'));
-    }
+    if (start) { V.M0 = V.gizmoTarget.matrixWorld.clone(); V.propM0 = new Map([...V.propSel].map(o => [o, o.matrix.clone()])); }
+    else if (V.M0) { V.M0 = null; commitProps(); }
     return;
   }
   if (V.pickMode === 'surfaces') {
@@ -858,11 +921,9 @@ function onGizmoDrag(start) {
 function onGizmoChange() {
   if (V.placing) return;
   if (V.pickMode === 'props') {
-    if (V.selProp && V.M0) {
-      V.gizmoTarget.updateMatrixWorld();
-      const W = V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert());
-      V.selProp.matrix.copy(W.multiply(V.propM0)); V.selProp.updateMatrixWorld(true);
-      if (V.propBox) V.propBox.update();
+    if (V.propM0 && V.M0) {
+      for (const [o, m0] of V.propM0) { o.matrix.copy(propDragMatrix(m0)); o.updateMatrixWorld(true); }
+      updatePropBoxes();
     }
     return;
   }
@@ -1242,10 +1303,10 @@ function renderWorldTab() {
         el('button', { class: 'danger', onclick: deleteManyProps }, 'Delete all (Del)'),
         el('button', { onclick: hideManyProps }, 'Hide all'),
         el('button', { onclick: () => selectProp(null) }, 'Clear selection')),
-      el('p', { class: 'hint' }, 'Ctrl+click adds or removes a prop. Props inside groups cannot be deleted; Delete leaves those and Hide shrinks them instead.')));
+      el('p', { class: 'hint' }, 'Ctrl+click adds or removes a prop. G move / R rotate / Shift+S scale moves them all together on the world axes, about their centre; saved when you let go. Props inside groups cannot be deleted; Delete leaves those and Hide shrinks them instead.')));
   } else if (V.pickMode === 'props') {
     const s = section(V.selProp ? `Prop: ${V.selProp.userData.prop.model.split(/[\\/]/).pop()}` : 'Props');
-    if (!V.selProp) s.append(el('p', { class: 'hint' }, 'Signs, lampposts, bridges, waterfalls… the level places with its _ext models. Click one, then G move / R rotate / Shift+S scale; saved when you let go. Turn on "Level props" above to see them.'));
+    if (!V.selProp) s.append(el('p', { class: 'hint' }, 'Signs, lampposts, bridges, waterfalls… the level places with its _ext models. Click one (Ctrl+click for more), then G move / R rotate / Shift+S scale on the world axes; saved when you let go. Del deletes. Turn on "Level props" above to see them.'));
     else s.append(el('p', { class: 'dim small' }, `Placed by ${V.selProp.userData.prop.ext}`),
       el('div', { class: 'row gap', style: 'flex-wrap:wrap' },
         el('button', { onclick: () => V.gizmo.setMode('translate') }, 'Move (G)'),
@@ -1455,6 +1516,14 @@ window.V3D = {
     V.renderer.domElement.focus();
     await loadLevel();
   },
+  // a new sky dome: only the sky is built again (the view, camera and selection stay)
+  async skyChanged() {
+    if (!V.visible || !LV.data) return;
+    const m = await call('level_models', LV.data.code, LV.data.mp);
+    if (!m || m.error) return;
+    V.mdl = m; V.templates = {};
+    buildSky();
+  },
   levelChanged() {
     V.key = null; V.selField = -1; V.mdl = null; cancelPlacing(); clearSurfaceSel();
     if (V.visible) loadLevel(); else { V.data = null; renderWorldTab(); }
@@ -1472,6 +1541,17 @@ window.V3D = {
     if (!V.visible) return;
     if (V.pickMode !== 'ai' || V.allMode) window.V3D.setPickMode('ai');
     await V.ai.selectByName(LV.data.code, name);
+  },
+  hasPropSel: () => !!(V.visible && V.pickMode === 'props' && V.propSel && V.propSel.size),
+  deleteProps: () => deletePropSelection(),
+  async selectPropsAt(moffs) {
+    if (!V.visible) return;
+    for (let k = 0; k < 100 && (V.loading || !V.props.children.length); k++) await new Promise(r => setTimeout(r, 100));
+    const set = new Set(moffs);
+    const objs = V.props.children.filter(c => c.userData.prop && set.has(c.userData.prop.moff));
+    if (V.pickMode !== 'props' || V.allMode) window.V3D.setPickMode('props');
+    V.propSel = new Set(objs);
+    showPropSel();
   },
   async selectPropAt(moff) {
     if (!V.visible) return;
