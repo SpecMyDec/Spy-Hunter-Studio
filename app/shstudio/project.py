@@ -19,6 +19,17 @@ LEVELS = [  # (folder, display name) in the order the game's level table lists t
     ('VE2', 'Venice 2'), ('MID', 'Mideast'),
 ]
 
+# The 15th mission (newslot.py): the game's unused level 0, files in a folder TEST the
+# Studio adds to the disc. Until the mission's own copy of a file is saved, it reads Key
+# West 1's (the mission is built on the Key West level class and starts as its copy).
+MISSION, MISSION_BASE = 'TEST', 'KW1'
+MISSION_FILES = {  # file in TEST -> Key West 1's
+    'TEST.PCK': 'KW1.PCK', 'TESTD.PCK': 'KW1D.PCK', 'MPTEST.PCK': 'MPKW1.PCK', 'MPTESTD.PCK': 'MPKW1D.PCK',
+    'TEST.AI': 'KW1.AI', 'TEST.WTR': 'KW1.WTR', 'OBJECTS.TXT': 'OBJECTS.TXT', 'NPC.TXT': 'NPC.TXT',
+    'PFX.TXT': 'PFX.TXT', 'MPOBJS.TXT': 'MPOBJS.TXT', 'MPNPC.TXT': 'MPNPC.TXT', 'MPPFX.TXT': 'MPPFX.TXT',
+}
+MISSION_NAME = 'New mission (15th)'
+
 DEFAULT_ISO = os.path.join(os.path.expanduser('~'), 'Desktop', 'Games', 'PCSX2', 'Games', 'SpyHunter (USA).iso')
 DEFAULT_PCSX2 = os.path.join(os.path.expanduser('~'), 'Desktop', 'Games', 'PCSX2', 'pcsx2-qt.exe')
 
@@ -79,11 +90,24 @@ class Project:
     def is_modded(self, disc_path):
         return os.path.isfile(self.mod_path(disc_path))
 
+    def mission_on(self):
+        return bool((self.settings.get('mission15') or {}).get('enabled'))
+
+    def _mission_base(self, disc_path):
+        """Key West 1's file a TEST file starts from (None when it is not one)."""
+        folder, _, name = disc_path.replace('\\', '/').upper().rpartition('/')
+        if folder == MISSION and name in MISSION_FILES:
+            return f'{MISSION_BASE}/{MISSION_FILES[name]}'
+        return None
+
     def read(self, disc_path, original=False):
         mp = self.mod_path(disc_path)
         if not original and os.path.isfile(mp):
             with open(mp, 'rb') as f:
                 return f.read()
+        base = self._mission_base(disc_path)
+        if base:
+            disc_path = base
         with self.lock:
             return self.iso().read_file(disc_path)
 
@@ -151,6 +175,12 @@ class Project:
 
     def list_dir(self, folder):
         pre = folder.upper().rstrip('/') + '/'
+        if pre == MISSION + '/':
+            names = set(MISSION_FILES) if self.mission_on() else set()
+            mdir = os.path.join(self.mods, MISSION)
+            if os.path.isdir(mdir):
+                names |= {n for n in os.listdir(mdir) if os.path.isfile(os.path.join(mdir, n)) and not n.endswith('.tmp')}
+            return sorted(names)
         names = {e.name for e in self.iso().files() if e.path.upper().startswith(pre)
                  and '/' not in e.path[len(pre):]}
         # files the Studio adds to the disc (e.g. a Proving Grounds traffic list)
@@ -183,13 +213,29 @@ class Project:
         for e in self.iso().files():
             if e.path.upper().endswith('.PCK') or e.path.upper().endswith('.JNK'):
                 out.append(e.path)
+        if self.mission_on():                    # the 15th mission's archives
+            out += [f'{MISSION}/{n}' for n in MISSION_FILES if n.endswith('.PCK')]
         return sorted(out)
 
     def build(self, progress=None):
         repl = {}
         for rel in self.modded_files():
+            if rel.upper().startswith(MISSION + '/') and not self.mission_on():
+                continue                          # a switched-off 15th mission stays off the disc
             with open(os.path.join(self.mods, rel), 'rb') as f:
                 repl[rel] = f.read()
+        if self.mission_on():
+            # the 15th mission: its whole folder (the disc has none) and the program patch
+            from . import newslot
+            for name in MISSION_FILES:
+                rel = f'{MISSION}/{name}'
+                if rel not in repl:
+                    repl[rel] = self.read(rel)
+            m = self.settings.get('mission15') or {}
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            repl['SLUS_200.56'] = newslot.patch(elf, self.read('SLUS_200.56', original=True),
+                                                {k: m.get(k) for k, *_r in newslot.TEXTS if m.get(k) is not None},
+                                                m.get('name'))
             if rel.upper().endswith('.PCK'):
                 # level archives must keep the game's material/texture order (see leveledit.normalize)
                 from . import leveledit

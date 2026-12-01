@@ -144,16 +144,20 @@ def build(src_iso, out_iso, replacements, progress=None):
     if os.path.abspath(src_iso).lower() == os.path.abspath(out_iso).lower():
         raise ValueError('The output ISO must be a different file from the original')
     iso = Iso(src_iso)
-    plan, new = [], {}
+    plan, new, new_dirs = [], {}, {}
     for path, data in replacements.items():
         e = iso.get(path)
         if e is not None and e.isdir:
             iso.close()
             raise FileNotFoundError(f'{path} is a folder on the disc')
         if e is None:
-            # a file the disc does not have: added to its (existing) folder
+            # a file the disc does not have: added to its folder (a new folder is made in
+            # the root when the disc has none of that name)
             folder, _, name = path.replace('\\', '/').rpartition('/')
             d = iso.get(folder) if folder else None
+            if folder and d is None and '/' not in folder:
+                new_dirs.setdefault(folder.upper(), []).append((name.upper(), data))
+                continue
             if d is None or not d.isdir:
                 iso.close()
                 raise FileNotFoundError(f'{path}: the folder {folder or "(root)"} is not on the disc')
@@ -197,6 +201,8 @@ def build(src_iso, out_iso, replacements, progress=None):
             for pos in (d.lba * SEC, d.rec_pos):          # the folder's own '.' record and its parent's record
                 f.seek(pos + 10)
                 f.write(struct.pack('<I', len(out)) + struct.pack('>I', len(out)))
+        if new_dirs:
+            end_lba = _add_folders(f, new_dirs, end_lba, report)
         if end_lba > blocks:
             f.seek(16 * SEC + 80)
             f.write(struct.pack('<I', end_lba) + struct.pack('>I', end_lba))
@@ -204,3 +210,99 @@ def build(src_iso, out_iso, replacements, progress=None):
             f.write(b'\0')
     os.replace(tmp, out_iso)
     return report
+
+
+def _put_records(recs, room=None):
+    """Directory records packed into sectors (a record never crosses a sector boundary)."""
+    out = b''
+    for r in recs:
+        if len(out) % SEC + len(r) > SEC:
+            out += b'\0' * (SEC - len(out) % SEC)
+        out += r
+    return out
+
+
+def _add_folders(f, new_dirs, end_lba, report):
+    """New folders in the root, each with its files: the folder's own sector(s) ('.', '..'
+    and the file records), its record in the root folder, the root's size everywhere it is
+    recorded, and both path tables (L and M, and their optional copies) rebuilt."""
+    f.seek(16 * SEC)
+    pvd = bytearray(f.read(SEC))
+    root_lba = struct.unpack_from('<I', pvd, 156 + 2)[0]
+    root_size = struct.unpack_from('<I', pvd, 156 + 10)[0]
+    f.seek(root_lba * SEC)
+    root_recs = _dir_records(f.read(root_size))
+    dir_tmpl = next(r for r in root_recs[2:] if r[25] & 2)                # a folder's record
+    f.seek(struct.unpack_from('<I', dir_tmpl, 2)[0] * SEC)
+    sub = _dir_records(f.read(struct.unpack_from('<I', dir_tmpl, 10)[0]))
+    dot_tmpl, dotdot = sub[0], sub[1]
+    file_tmpl = next(r for r in sub[2:] if not r[25] & 2)
+    for name, files in sorted(new_dirs.items()):
+        recs = [_file_record(file_tmpl, fn + ';1', 0, 0) for fn, _d in files]
+        dsec = max(1, (len(_put_records([dot_tmpl, dotdot] + recs)) + SEC - 1) // SEC)
+        dir_lba = end_lba
+        end_lba += dsec
+        recs = []
+        for fname, data in sorted(files):
+            need = max(1, (len(data) + SEC - 1) // SEC)
+            f.seek(end_lba * SEC)
+            f.write(data + b'\0' * (need * SEC - len(data)))
+            recs.append(_file_record(file_tmpl, fname + ';1', end_lba, len(data)))
+            report.append(f'{name}/{fname}: added, {len(data)} bytes at sector {end_lba}')
+            end_lba += need
+        dsize = dsec * SEC
+        dot = bytearray(dot_tmpl)
+        dot[2:10] = struct.pack('<I', dir_lba) + struct.pack('>I', dir_lba)
+        dot[10:18] = struct.pack('<I', dsize) + struct.pack('>I', dsize)
+        out = _put_records([bytes(dot), bytes(dotdot)] + sorted(recs, key=lambda r: r[33:33 + r[32]]))
+        f.seek(dir_lba * SEC)
+        f.write(out + b'\0' * (dsize - len(out)))
+        root_recs.append(_file_record(dir_tmpl, name, dir_lba, dsize))
+        report.append(f'{name}: new folder at sector {dir_lba}')
+    # the root folder: '.' and '..' first, then names in ISO order
+    head = root_recs[:2]
+    body = sorted(root_recs[2:], key=lambda r: r[33:33 + r[32]])
+    out = _put_records(head + body)
+    room = ((root_size + SEC - 1) // SEC) * SEC
+    if len(out) > room:
+        raise ValueError('No room in the root folder of the disc for a new folder')
+    f.seek(root_lba * SEC)
+    f.write(out + b'\0' * (room - len(out)))
+    # the root's size wherever it is recorded: the volume descriptor, the root's '.' and
+    # '..', and every folder's '..'
+    sizes = struct.pack('<I', len(out)) + struct.pack('>I', len(out))
+    dirs = [(r[33:33 + r[32]], struct.unpack_from('<I', r, 2)[0]) for r in body if r[25] & 2]
+    f.seek(16 * SEC + 156 + 10)
+    f.write(sizes)
+    f.seek(root_lba * SEC + 10)
+    f.write(sizes)
+    f.seek(root_lba * SEC + head[0][0] + 10)
+    f.write(sizes)
+    for _n, lba in dirs:
+        f.seek(lba * SEC)
+        first = f.read(1)[0]
+        f.seek(lba * SEC + first + 10)
+        f.write(sizes)
+    # path tables: the root, then its folders by name
+    ents = [(b'\x00', root_lba)] + sorted(dirs)
+
+    def table(big):
+        t = b''
+        for nm, lba in ents:
+            t += bytes([len(nm), 0]) + struct.pack('>I' if big else '<I', lba) + struct.pack('>H' if big else '<H', 1) + nm
+            if len(nm) % 2:
+                t += b'\0'
+        return t
+    L, M = table(False), table(True)
+    if len(L) > SEC:
+        raise ValueError('the path table would not fit')
+    struct.pack_into('<I', pvd, 132, len(L))
+    struct.pack_into('>I', pvd, 136, len(L))
+    for off, t, fmt in ((140, L, '<I'), (144, L, '<I'), (148, M, '>I'), (152, M, '>I')):
+        lba = struct.unpack_from(fmt, pvd, off)[0]
+        if lba:
+            f.seek(lba * SEC)
+            f.write(t + b'\0' * (SEC - len(t)))
+    f.seek(16 * SEC + 132)
+    f.write(pvd[132:140])
+    return end_lba

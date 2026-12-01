@@ -164,6 +164,15 @@ const LV = { data: null, blocks: [], sel: -1, dirty: false, hidden: new Set(DEFA
 
 function lvSetDirty(v) { LV.dirty = v; $('#lvDirty').textContent = v ? 'Unsaved changes' : ''; }
 
+function rebuildLevelSelect(pick) {
+  // the level list changed (the 15th mission added or removed)
+  const sel = $('#lvSel');
+  const cur = pick || sel.value;
+  sel.innerHTML = '';
+  for (const l of STATE.levels) sel.append(el('option', { value: l.code }, `${l.name} (${l.code})`));
+  sel.value = STATE.levels.some(l => l.code === cur) ? cur : STATE.levels[0].code;
+  loadLevel();
+}
 async function initLevels() {
   const sel = $('#lvSel');
   for (const l of STATE.levels) sel.append(el('option', { value: l.code }, `${l.name} (${l.code})`));
@@ -187,6 +196,14 @@ async function initLevels() {
   });
   $('#objSearch').addEventListener('input', renderObjList);
   $('#lvNew').addEventListener('click', async () => {
+    if (!STATE.mission15 && confirm('Add a 15th mission to the game?\n\nThe game has an unused level slot: it becomes a new mission in the mission menu, after Middle East, with your own title and briefing. It starts as a blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level from a model.\n\nOK = add the 15th mission.\nCancel = build a new level from a model in this level’s place instead.')) {
+      const r = await call('mission_set', true);
+      if (!r || r.error) return;
+      await refreshState();
+      rebuildLevelSelect('TEST');
+      toast('15th mission added: it is the last entry of the level list');
+      return;
+    }
     // the New level section lives in the World tab of the 3D view
     if (!V3D.isVisible()) { $$('#lvView button').forEach(b => b.classList.toggle('on', b.dataset.v === '3d')); V3D.show(true); }
     $$('#sideTabs button').forEach(x => x.classList.toggle('on', x.dataset.tab === 'world'));
@@ -467,6 +484,35 @@ async function renderLevelSettings(force = false) {
   const sec = (t, ...kids) => el('div', { class: 'wsec' }, el('h4', {}, t), ...kids);
   const story = LV.data.mp ? ' (story and 2-player)' : '';
 
+  if (S.mission) {
+    // the 15th mission: its menu card and briefing
+    const T = S.texts, inputs = {};
+    const field = (key, label) => {
+      const i = el('input', { value: T[key] || '', maxlength: T.rooms[key], style: 'width:100%;text-transform:uppercase' });
+      inputs[key] = i;
+      return el('label', { class: 'small', style: 'display:block;margin:3px 0' }, label, i);
+    };
+    box.append(sec('15th mission',
+      el('p', { class: 'hint' }, 'In the mission menu after Middle East (press Up on mission 1). It is the game’s unused test-level slot, built on the Key West 1 level: Revert level gives back the blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level…'),
+      field('name', 'Mission name (pause and results screens)'),
+      el('div', { class: 'row gap' }, field('name1', 'Card title, line 1'), field('name2', 'line 2'), field('number', 'No.')),
+      field('brief1', 'Briefing'), field('brief2', ''), field('brief3', ''), field('brief4', ''), field('brief5', ''),
+      el('div', { class: 'row gap', style: 'margin-top:6px' },
+        el('button', { class: 'primary', onclick: async () => {
+          const texts = {}; for (const k in inputs) texts[k] = inputs[k].value;
+          const r = await call('mission_set', null, texts);
+          if (r && !r.error) { toast('Mission texts saved (they go into the next built disc)'); renderLevelSettings(true); }
+        } }, 'Save texts'),
+        el('button', { class: 'danger', onclick: async () => {
+          if (!confirm('Take the 15th mission off the disc? Its files are kept: add it again with New level… to get it back as it was.')) return;
+          const r = await call('mission_set', false);
+          if (r && !r.error) { await refreshState(); rebuildLevelSelect('KW1'); toast('15th mission off'); }
+        } }, 'Remove the 15th mission')),
+      el('p', { class: 'hint' }, 'Objectives: a Waypoint (gate) with Objective 0 to 9 completes that objective - 0 is the primary one, needed to pass the mission; Objective -1 is the end of the mission. A gate must reach from below the road surface (its LeftXYZ / RightXYZ a little under the road, Height about 8), or the car passes over it.')));
+    box.append(el('p', { class: 'hint' }, 'Music, sky and weapons: the mission uses Key West 1’s (it is built by that level’s program); change them on Key West 1’s Level tab.'));
+  }
+
+  if (!S.mission) {
   // music
   const ms = el('select', {});
   S.music_list.forEach((n, i) => ms.append(el('option', { value: i }, n.replace(/^spyhunter - /, '') + (i === S.music_default ? ' (game default)' : ''))));
@@ -488,6 +534,7 @@ async function renderLevelSettings(force = false) {
   };
   box.append(sec('Sky', el('div', { class: 'row gap' }, ss),
     el('p', { class: 'hint' }, `Another level's sky dome, copied into this level${story ? ' (story and 2-player archives)' : ''}. Its textures can then be replaced on the Textures page like any other.`)));
+  }
 
   // sun
   const toHex = c => '#' + c.map(v => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('');
@@ -528,6 +575,7 @@ async function renderLevelSettings(force = false) {
     el('div', { class: 'row gap' }, el('button', { disabled: !sunMod, onclick: async () => { await apply('level_sun_set', null); toast('Sun back to the game\u2019s'); } }, 'Game default')),
     el('p', { class: 'hint' }, 'Lights the cars, props and targets. The road and buildings have their lighting baked into their vertex colours, so the sun does not change them. Shade = the light on the sides facing away from the sun. Strength above 1 may wash colours out.')));
 
+  if (S.mission) { box.append(el('p', { class: 'hint' }, 'The sun is saved straight away.')); return; }
   // weapons
   const W = { ...S.weapons }, A = { ...S.ammo };
   const tbl = el('div', { class: 'wgrid' });

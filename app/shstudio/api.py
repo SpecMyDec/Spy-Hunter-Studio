@@ -13,7 +13,7 @@ import numpy as np
 
 from . import leveledit, models, objtxt, pgcode, tables, texture, track, typemodels, vk, water, world
 from .api_media import MediaMixin
-from .project import LEVELS, Project
+from .project import LEVELS, MISSION, MISSION_NAME, Project
 
 ELF = 'SLUS_200.56'
 
@@ -65,7 +65,8 @@ class Api(MediaMixin):
         except Exception:      # noqa: BLE001
             engine = ''
         return {'settings': s, 'iso_ok': ok, 'iso_msg': msg,
-                'levels': [{'code': c, 'name': n} for c, n in LEVELS],
+                'levels': [{'code': c, 'name': n} for c, n in self._levels()],
+                'mission15': self._p.mission_on(),
                 'modded': self._p.modded_files(), 'workspace': self._p.root, 'engine': engine}
 
     @safe
@@ -429,7 +430,10 @@ class Api(MediaMixin):
                 else:
                     self._p.write(ELF, nd)
                 reverted.append(ELF)
-        if self._p.is_modded(ELF):              # music, sky and weapons back to the game's
+        if code == MISSION and self._p.mission_on():
+            self._p.write(f'{MISSION}/OBJECTS.TXT', self._blank_mission())
+            self._sync_mission_sky()
+        if self._p.is_modded(ELF) and code != MISSION:   # music, sky and weapons back to the game's
             from . import levelmods
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
             nd = levelmods.restore_level(cur, orig, code)
@@ -493,6 +497,11 @@ class Api(MediaMixin):
         from . import levelmods as M
         elf = self._p.read(ELF)
         orig = self._p.read(ELF, original=True)
+        if code == MISSION:
+            dp = self._level_arcs(code)[0][1]
+            return {'mission': True, 'shared_with': 'KW1',
+                    'sun': M.sun_get(self._p.read(dp)), 'sun_default': M.sun_get(self._p.read(dp, original=True)),
+                    'texts': self.mission_get()}
         mi, mo = M.music_get(elf, code), M.music_get(orig, code)
         sky, sky0 = M.sky_get(elf, code), M.sky_get(orig, code)
         dp = self._level_arcs(code)[0][1]
@@ -551,6 +560,8 @@ class Api(MediaMixin):
             pcs[idx[0]:idx[-1] + 1] = new
             self._put_file(apath, vkstream.join(pcs, tail))
         self._put_elf(M.sky_set(self._p.read(ELF), orig, code, name))
+        if code == 'KW1':
+            self._sync_mission_sky()
         return {'ok': True, 'modded': self._p.modded_files(), 'settings': self.level_settings(code)}
 
     @safe
@@ -650,7 +661,128 @@ class Api(MediaMixin):
 
     # ------------------------------------------------------------ player car
     def _level_no(self, code):
+        if code == MISSION:
+            return 0                              # the 15th mission is the game's level 0
         return [c for c, _n in LEVELS].index(code) + 1
+
+    def _levels(self):
+        """The levels to edit: the 14, and the 15th mission when it is on."""
+        return list(LEVELS) + ([(MISSION, (self._p.settings.get('mission15') or {}).get('title') or MISSION_NAME)]
+                               if self._p.mission_on() else [])
+
+    # ------------------------------------------------------------ the 15th mission
+    @safe
+    def mission_get(self):
+        """The 15th mission (newslot.py): on or off, its menu card and briefing texts."""
+        from . import newslot
+        m = dict(self._p.settings.get('mission15') or {})
+        out = {'enabled': bool(m.get('enabled')), 'name': m.get('name') or 'NEW MISSION'}
+        for k, _o, room, d in newslot.TEXTS:
+            out[k] = m.get(k, d)
+        out['rooms'] = {k: room - 1 for k, _o, room, _d in newslot.TEXTS}
+        out['rooms']['name'] = newslot.NAME_ROOM - 1
+        return out
+
+    @safe
+    def mission_set(self, enabled=None, texts=None):
+        """Switch the 15th mission on / off, or change its texts. Switching it on the
+        first time gives it a blank mission: only the start, an objective gate and the end
+        gate along the road (its level is a copy of Key West 1 until you change it)."""
+        from . import newslot
+        m = dict(self._p.settings.get('mission15') or {})
+        if enabled is not None:
+            m['enabled'] = bool(enabled)
+        for k, v in (texts or {}).items():
+            if k == 'name' or k in {t[0] for t in newslot.TEXTS}:
+                m[k] = str(v or '')[:newslot.NAME_ROOM - 1 if k == 'name' else 99].upper()
+        self._p.set('mission15', m)
+        made = False
+        if m.get('enabled') and not self._p.is_modded(f'{MISSION}/OBJECTS.TXT'):
+            self._p.write(f'{MISSION}/OBJECTS.TXT', self._blank_mission())
+            made = True
+        if m.get('enabled'):
+            self._sync_mission_sky()
+        r = self.mission_get()
+        r['made_blank'] = made
+        r['modded'] = self._p.modded_files()
+        return r
+
+    def _blank_mission(self):
+        """OBJECTS.TXT of a blank mission on the Key West 1 level: the start, then along
+        the road a gate with Objective 0 (the primary objective) and the end gate
+        (Objective -1). Gates reach from below the road surface (a gate whose bottom is
+        above the car does not fire - found in PCSX2)."""
+        import math
+        from . import aifile
+        start = next(b for b in objtxt.parse(self._p.read_text('KW1/OBJECTS.TXT', original=True)).blocks
+                     if b.kind == 'StartPos')
+        sx, sy, sz = (float(v) for v in start.get('XYZ').split()[:3])
+        ai = aifile.parse(self._p.read('KW1/KW1.AI', original=True))
+        best = None
+        for sg in ai['segments']:
+            for ln in sg['lanes']:
+                P = [p[:3] for p in ln['points']]
+                for i, p in enumerate(P):
+                    d = math.hypot(p[0] - sx, p[1] - sy)
+                    if best is None or d < best[0]:
+                        best = (d, P, i, sg['name'])
+        _d, P, i, seg = best
+        # walk on along the road (following the links) to the gate distances
+        names = {sg['name']: sg for sg in ai['segments']}
+        pts = P[i:]
+        cur = seg
+        while sum(math.dist(pts[k][:2], pts[k + 1][:2]) for k in range(len(pts) - 1)) < 420 and ai['links'].get(cur):
+            cur = ai['links'][cur][0]
+            pts += names[cur]['lanes'][0]['points'][1:] if cur in names else []
+            pts = [p[:3] for p in pts]
+            if cur == seg:
+                break
+
+        def at(dist):
+            acc = 0.0
+            for k in range(len(pts) - 1):
+                a, b = pts[k], pts[k + 1]
+                L = math.dist(a[:2], b[:2])
+                if acc + L >= dist and L > 0:
+                    t = (dist - acc) / L
+                    x, y, z = (a[j] + (b[j] - a[j]) * t for j in range(3))
+                    ux, uy = (b[0] - a[0]) / L, (b[1] - a[1]) / L
+                    return x, y, z, ux, uy
+                acc += L
+            a, b = pts[-2], pts[-1]
+            L = math.dist(a[:2], b[:2]) or 1
+            return b[0], b[1], b[2], (b[0] - a[0]) / L, (b[1] - a[1]) / L
+        out = [f'StartPos 0 {{', f'  XYZ {sx:.6f} {sy:.6f} {sz:.6f}', f'  HPR {start.get("HPR")}', '  Enabled 1', '}', '']
+        for k, (dist, obj) in enumerate(((300, 0), (400, -1))):
+            x, y, z, ux, uy = at(dist)
+            lx, ly, rx, ry = x - uy * 25, y + ux * 25, x + uy * 25, y - ux * 25
+            out += [f'Waypoint {k} {{', f'  LeftXYZ {lx:.6f} {ly:.6f} {z - 1:.6f}', f'  RightXYZ {rx:.6f} {ry:.6f} {z - 1:.6f}',
+                    f'  Objective {obj}', '  Height 8.000000', '  Enabled 1', '}', '']
+        return '\n'.join(out)
+
+    def _sync_mission_sky(self):
+        """The 15th mission is built by Key West 1's constructor, which names the sky: its
+        archives must hold the same sky objects as Key West 1's (a sky missing from the
+        archive crashes the level load)."""
+        from . import vkstream
+        if not self._p.mission_on():
+            return False
+        from . import levelmods as M
+        is_env = lambda q: M.ENV_PATH in (q.path or '').replace(chr(92), '/')    # noqa: E731
+        changed = False
+        for src, dst in (('KW1/KW1.PCK', f'{MISSION}/{MISSION}.PCK'), ('KW1/MPKW1.PCK', f'{MISSION}/MP{MISSION}.PCK')):
+            sp = [q for q in vkstream.split(self._p.read(src))[0] if is_env(q)]
+            pcs, tail = vkstream.split(self._p.read(dst))
+            idx = [i for i, q in enumerate(pcs) if is_env(q)]
+            if [(q.cls, q.path) for q in sp] == [(pcs[i].cls, pcs[i].path) for i in idx]:
+                continue
+            if idx:
+                pcs[idx[0]:idx[-1] + 1] = sp
+            else:
+                pcs[len(pcs) - 1:len(pcs) - 1] = sp
+            self._put_file(dst, vkstream.join(pcs, tail))
+            changed = True
+        return changed
 
     @safe
     def player_car_get(self, code):
@@ -1845,6 +1977,8 @@ class Api(MediaMixin):
                             w = self._pg_drop_warning(code, self._p.read(lp))
                             if w:
                                 self._job['log'].append('WARNING: ' + w)
+                if self._sync_mission_sky():
+                    self._job['log'].append("15th mission: its sky follows Key West 1's")
                 out, rep = self._p.build(progress=lambda m: self._job['log'].append(m))
                 self._job['log'] += rep or ['No modded files - the output is a copy of the original.']
                 self._job['log'].append(f'Done: {out}')

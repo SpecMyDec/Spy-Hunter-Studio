@@ -253,13 +253,16 @@ def main():
     # a disc with grown files AND a new file in the same folder reads back exactly
     with tempfile.TemporaryDirectory() as tmp:
         want = {'PG1/PG1D.PCK': pd + b'\0' * 70000, 'PG1/OBJECTS.TXT': disc.read_file('PG1/OBJECTS.TXT') + b'\r\n' * 3000,
-                'PG1/NPC.TXT': b'civilian   NPC_18_Wheeler   1\r\n'}
+                'PG1/NPC.TXT': b'civilian   NPC_18_Wheeler   1\r\n',
+                'TEST/TEST.AI': b'x' * 5000, 'TEST/OBJECTS.TXT': b'StartPos 0 {\n}\n'}      # a new folder too
         out = os.path.join(tmp, 't.iso')
         isomod.build(path, out, want)
         b2 = isomod.Iso(out)
         assert all(b2.read_file(k) == v for k, v in want.items())
         assert all(b2.read_file(e.path) == disc.read_file(e.path) for e in disc.files()
-                   if e.path.startswith('PG1/') and e.path not in want)
+                   if e.path.startswith(('PG1/', 'VE2/', 'MOVIES/M_')) and e.path not in want)
+        assert sorted(e.path for e in b2.entries.values() if e.isdir) == sorted(
+            [e.path for e in disc.entries.values() if e.isdir] + ['TEST'])
         b2.close()
     with tempfile.TemporaryDirectory() as tmp:
         pr = Project(tmp)
@@ -416,6 +419,27 @@ def main():
         _st = api.level_settings('VE1')
         assert _st['music'] == _st['music_default'] and _st['sky'] == 'france_dawn.vk' and not _st['weapons_own']
         assert _st['sun'] == _st['sun_default']
+        # the 15th mission (newslot): the patch matches the program and undoes cleanly; the
+        # TEST folder reads Key West 1 until saved; switching it on gives a blank mission
+        # (a start and two gates) and the level list a 15th entry; its sky follows Key West 1's
+        from shstudio import newslot as _ns
+        _e0 = api._p.read('SLUS_200.56', original=True)
+        _e1 = _ns.patch(_e0, _e0, {'brief1': 'abc'}, 'x')
+        assert _ns.get(_e1)['brief1'] == 'ABC' and _ns.restore(_e1, _e0) == _e0
+        assert not api._p.list_dir('TEST')
+        _m = api.mission_set(True)
+        assert _m['made_blank'] and [l['code'] for l in api.state()['levels']][-1] == 'TEST'
+        assert api._p.read('TEST/TEST.PCK') == api._p.read('KW1/KW1.PCK', original=True)
+        _bl = objtxt.parse(api._p.read_text('TEST/OBJECTS.TXT')).blocks
+        assert [b.kind for b in _bl] == ['StartPos', 'Waypoint', 'Waypoint'] and [b.get('Objective') for b in _bl[1:]] == ['0', '-1']
+        assert api.level_load('TEST')['files']['ai'] == 'TEST/TEST.AI' and api.ai_lines('TEST')['required'] == ['ShTrackNode1']
+        api.level_sky_set('KW1', 'dusk.vk')
+        assert b'environments/dusk.vk' in api._p.read('TEST/TEST.PCK')
+        api.level_revert('KW1', False)
+        api._sync_mission_sky()
+        assert api._p.read('TEST/TEST.PCK') == api._p.read('KW1/KW1.PCK', original=True)
+        api.mission_set(False)
+        assert [l['code'] for l in api.state()['levels']][-1] == 'MID'
         _g = api.ai_lines('PG1')
         assert _g['why']['ShTrackNode6'] == 'start positions'
         assert len(_g['segments']) == 12 and 'ShTrackNode12' in _g['required']

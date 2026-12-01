@@ -37,6 +37,7 @@ from .mips import Asm, hi_lo
 LEVEL_CODES = ['PG1', 'GE1', 'VE1', 'KW1', 'FR1', 'PAN1', 'PG2', 'EN2', 'GE2', 'PAN2', 'FR2', 'KW2', 'VE2', 'MID']
 
 CAVE, CAVE_SIZE = 0x1fbcc8, 7808
+REGION = 0x800                       # this module's part of the cave (newslot.py has the rest)
 TABLE = CAVE + 0x100                 # 14 rows x 21 words
 ROW = 21 * 4
 SKYSTR = CAVE + 0x600                # 14 x 32-byte names
@@ -254,10 +255,10 @@ def _write_cave(elf, orig, rows, skies):
     o = hitpoints.v2o(b, CAVE)
     weapons_on = any(w != KEEP for r in rows for w in r)
     if not weapons_on and not any(s is not None for s in skies):
-        b[o:o + CAVE_SIZE] = orig[o:o + CAVE_SIZE]
+        b[o:o + REGION] = orig[o:o + REGION]
         _put(b, HOOK, _w(orig, HOOK))
         return bytes(b)
-    cave = bytearray(CAVE_SIZE)
+    cave = bytearray(REGION)
     code = _code()
     cave[:len(code)] = code
     for i, r in enumerate(rows):
@@ -266,7 +267,7 @@ def _write_cave(elf, orig, rows, skies):
         if s is not None:
             e = s.encode('latin1')[:31]
             cave[0x600 + 32 * i:0x600 + 32 * i + len(e)] = e
-    b[o:o + CAVE_SIZE] = cave
+    b[o:o + REGION] = cave
     _put(b, HOOK, (0x0C000000 | (CAVE >> 2)) if weapons_on else _w(orig, HOOK))
     return bytes(b)
 

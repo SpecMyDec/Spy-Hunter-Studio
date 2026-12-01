@@ -462,7 +462,7 @@ def _legacy_stages(t):
 def set_level(elf, orig, level_no, car, stage=(0, 0, 0)):
     """The program with this level's spy car (0/1/2) and stages set; patched in on first
     use (older layouts converted), taken out again when every level is back to the game's."""
-    assert 0 < level_no < 16 and car in (0, 1, 2) and len(stage) == 3 and all(s in (0, 1, 2) for s in stage)
+    assert 0 <= level_no < 16 and car in (0, 1, 2) and len(stage) == 3 and all(s in (0, 1, 2) for s in stage)
     b = bytearray(elf)
     data, code, labels = _code()
     oc = hitpoints.v2o(elf, CALL)

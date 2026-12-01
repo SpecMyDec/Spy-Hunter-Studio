@@ -171,6 +171,7 @@ NEEDED = {
     'PAN1': {1: _S + ', ' + _E, 2: _F, 3: _F},
     'PAN2': {19: _S + ', ' + _E},
     'EN2': {1: _S, **{n: _E for n in (8, 35, 38, 54, 55, 57, 60, 61, 62, 65, 70, 73, 74)}},
+    'TEST': {1: _S},                   # the 15th mission: a Key West 1 level class
     'MID': {1: _S, 61: 'start positions', 65: 'start positions', 70: _F,
             **{n: _E for n in (38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55, 57, 58,
                                90, 91, 92, 93, 94, 95, 96)}},
