@@ -248,3 +248,5 @@ table.t td.n input { width: 64px; }
 
 .objgrid { display: grid; grid-template-columns: 22px 50px 1fr 96px 58px; gap: 4px 6px; align-items: center; }
 .objgrid input[type=checkbox] { margin: 0; }
+
+.boxsel { position: absolute; display: none; border: 1px solid #ffd23f; background: rgba(255, 210, 63, 0.12); pointer-events: none; z-index: 5; }

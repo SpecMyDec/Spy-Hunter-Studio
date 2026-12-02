@@ -266,7 +266,7 @@ export function createAI(ctx) {
   }
   function scaleHandles() {
     const d = V.camera.position.distanceTo(V.controls.target);
-    const r = Math.max(0.6, d * 0.009);
+    const r = Math.max(0.15, d * 0.00225);          // a quarter of the first versions' size
     for (const c of A.group.children) if (c.isMesh) c.scale.setScalar(r);
   }
 

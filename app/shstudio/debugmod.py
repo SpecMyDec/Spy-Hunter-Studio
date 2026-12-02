@@ -729,7 +729,7 @@ DD_ON, DD_APPLIED, DD_BASE_CULL, DD_APP_CULL = 0x00, 0x04, 0x08, 0x0c
 DD_BASE_FMIN, DD_BASE_FMAX, DD_APP_FMIN, DD_APP_FMAX, DD_BASE_FAR, DD_APP_FAR = 0x10, 0x14, 0x18, 0x1c, 0x20, 0x24
 
 
-def _drawdist(a):
+def _drawdist(a, toggle_only=False):
     """DRAWDIST (from FRAME: s0 = the level, s2 = the controller, s3 = the player)."""
     a.label('DRAWDIST')
     a.addiu('sp', 'sp', -0x40)
@@ -753,6 +753,9 @@ def _drawdist(a):
     a.jal('SET_ALERT')
     a.addu('a0', 'a0', 't2')
     a.label('ddnot')
+    if toggle_only:                                      # leveldraw.py does the work (with its per-level factor)
+        a.b('ddret')
+        a.nop()
     a.beq('s3', 'zero', 'ddret')
     a.nop()
     a.lw('s5', 0xc48, 's3')                              # ShCamera
@@ -873,11 +876,11 @@ def _skyxyz(a):
     a.addiu('sp', 'sp', 0x20)
 
 
-def build_cave2():
+def build_cave2(toggle_only=False):
     """-> (cave 2 bytes, labels): the alerts and DRAWDIST, with their data."""
     a = Asm(CAVE2)
     _alerts(a)
-    _drawdist(a)
+    _drawdist(a, toggle_only)
     _skyxyz(a)
     while a.pc % 16:
         a.nop()
@@ -888,9 +891,14 @@ def build_cave2():
     return code + bytes(CAVE2_SIZE - len(code)), dict(a.labels)
 
 
-def build_code():
+def dd_on_address(external=True):
+    """Where the FAR VIEW toggle flag is (for leveldraw.py)."""
+    return build_cave2(external)[1]['DD_DATA'] + DD_ON
+
+
+def build_code(toggle_only=False):
     """-> (cave bytes, FRAME address, NOCLIP address); cave 2 in build_code.cave2"""
-    blob2, labels2 = build_cave2()
+    blob2, labels2 = build_cave2(toggle_only)
     EXT.clear()
     EXT.update(labels2)
     a = Asm(CAVE)
@@ -923,16 +931,17 @@ def is_patched(elf):
     return struct.unpack_from('<I', elf, o)[0] != SPY_UPDATE
 
 
-def patch(elf):
+def patch(elf, external_dd=False):
     """The game program with the debug mod in. Raises if the program is not the one the
-    mod was made for."""
+    mod was made for. external_dd: leveldraw.py is in and does the draw distance and the
+    sky dome (the debug mod only toggles FAR VIEW)."""
     if is_patched(elf):
         return elf
     b = bytearray(elf)
     oh = hitpoints.v2o(elf, HOOK)
     if bytes(b[oh:oh + len(HOOK_ORIG)]) != HOOK_ORIG:
         raise ValueError('The game program is not the expected version (the level update hook differs)')
-    blob, frame, noclip = build_code()
+    blob, frame, noclip = build_code(external_dd)
     labels = build_code.labels
     sites = []
     for addr, word, kind in FREEZE_SITES:
@@ -951,9 +960,10 @@ def patch(elf):
         raise ValueError('The game program is not the expected version (frame advance call differs)')
     sites.append((oa, (3 << 26) | ((labels['LEVEL_ALERT'] >> 2) & 0x3ffffff)))
     osk = hitpoints.v2o(elf, SKY_XYZ_CALL)
-    if struct.unpack_from('<I', b, osk)[0] != (3 << 26) | (MAKE_XYZ >> 2):
-        raise ValueError('The game program is not the expected version (sky dome call differs)')
-    sites.append((osk, (3 << 26) | ((labels['SKYXYZ'] >> 2) & 0x3ffffff)))
+    if not external_dd:                                  # (with leveldraw.py in, the call is its own)
+        if struct.unpack_from('<I', b, osk)[0] != (3 << 26) | (MAKE_XYZ >> 2):
+            raise ValueError('The game program is not the expected version (sky dome call differs)')
+        sites.append((osk, (3 << 26) | ((labels['SKYXYZ'] >> 2) & 0x3ffffff)))
     og = hitpoints.v2o(elf, GET_ELAPSED)
     if bytes(b[og:og + 8]) != GET_ELAPSED_ORIG:
         raise ValueError('The game program is not the expected version (getElapsedTime differs)')

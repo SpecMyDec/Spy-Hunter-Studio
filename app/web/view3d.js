@@ -76,7 +76,32 @@ function init() {
     if (V.pickMode === 'water' && e.button === 0 && !V.gizmo.axis) { painting = true; V.controls.enabled = false; waterSnapshot(); paintWater(e); }
   });
   r.domElement.addEventListener('pointermove', e => { if (painting) paintWater(e); else V.ai.onMove(e); });
+  // Shift + left drag: box select (taken before the orbit controls see the press)
+  const boxEl = el('div', { class: 'boxsel' });
+  host.append(boxEl);
+  host.addEventListener('pointerdown', e => {
+    if (!e.shiftKey || e.button !== 0 || e.target !== r.domElement) return;
+    if (V.placing || V.pickMode === 'ai' || V.pickMode === 'water' || V.pickMode === 'prefabs' || V.gizmo.axis) return;
+    e.stopPropagation(); e.preventDefault();
+    down = null;
+    V.box = { x0: e.clientX, y0: e.clientY, x1: e.clientX, y1: e.clientY };
+    r.domElement.focus();
+  }, true);
+  window.addEventListener('pointermove', e => {
+    if (!V.box) return;
+    V.box.x1 = e.clientX; V.box.y1 = e.clientY;
+    const hr = host.getBoundingClientRect();
+    Object.assign(boxEl.style, { display: 'block', left: Math.min(V.box.x0, V.box.x1) - hr.left + 'px', top: Math.min(V.box.y0, V.box.y1) - hr.top + 'px',
+      width: Math.abs(V.box.x1 - V.box.x0) + 'px', height: Math.abs(V.box.y1 - V.box.y0) + 'px' });
+  });
   window.addEventListener('pointerup', e => {
+    if (!V.box) return;
+    const B = V.box; V.box = null; boxEl.style.display = 'none';
+    if (Math.abs(B.x1 - B.x0) + Math.abs(B.y1 - B.y0) < 5) pick(e);     // a Shift+click: add / remove one
+    else boxSelect(B.x0, B.y0, B.x1, B.y1);
+  }, true);
+  window.addEventListener('pointerup', e => {
+    if (V.box) return;
     if (V.ai.onUp(e)) return;
     if (painting) { painting = false; V.controls.enabled = true; return; }
     if (e.target !== r.domElement) return;
@@ -97,6 +122,13 @@ function init() {
   loop();
 }
 
+window.addEventListener('keydown', e => { if (e.key === 'Control') setCtrl(true); });
+window.addEventListener('keyup', e => { if (e.key === 'Control') setCtrl(false); });
+window.addEventListener('blur', () => setCtrl(false));
+function setCtrl(on) {
+  V.ctrl = on;
+  if (V.gizmo) V.gizmo.setRotationSnap(on ? SNAP * Math.PI / 180 : null);
+}
 function onKey(e) {
   if (V.ai && V.ai.key(e)) return;
   const k = e.key.toLowerCase();
@@ -111,7 +143,14 @@ function onKey(e) {
   if (k === 'delete' && surf) { mine(); deleteSel(); return; }
   if (V.pickMode === 'props' && V.propSel && V.propSel.size && k === 'delete') { mine(); deletePropSelection(); return; }
   if (V.pickMode === 'props' && V.selProp && e.ctrlKey && k === 'd') { mine(); duplicateProp(); return; }
-  if (k === 'escape') { mine(); if (V.placing) cancelPlacing(); else if (surf) { clearSurfaceSel(); renderWorldTab(); } else V.gizmo.detach(); return; }
+  if (e.shiftKey && k === 'p') { mine(); startPrefab(); return; }
+  if (k === 'escape') {
+    mine();
+    if (V.prefabPlacing) { V.prefabPlacing = null; renderWorldTab(); return; }
+    if (V.mixed) { dropMixed(); renderWorldTab(); return; }
+    if (V.placing) cancelPlacing(); else if (surf) { clearSurfaceSel(); renderWorldTab(); } else V.gizmo.detach();
+    return;
+  }
   if (k === 'enter' && V.placing) { mine(); commitPlacing(); return; }
   if (k === 'g' && !e.ctrlKey) { V.gizmo.setMode('translate'); return; }
   if (k === 'r' && !e.ctrlKey) { setRotate(); return; }
@@ -122,8 +161,7 @@ function onKey(e) {
 }
 function setRotate() {
   V.gizmo.setMode('rotate');
-  const objOnly = V.pickMode === 'objects' && !V.placing;    // objects turn only around Z (heading)
-  V.gizmo.showX = !objOnly; V.gizmo.showY = !objOnly; V.gizmo.showZ = true;
+  V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true;      // objects: heading Z, pitch X, roll Y
 }
 
 function resize() {
@@ -330,6 +368,7 @@ function buildSky() {
     const m = new THREE.MeshBasicMaterial({ map: o.material.map, side: THREE.DoubleSide, depthTest: false, depthWrite: false, fog: false });
     o.material.dispose(); o.material = m; o.renderOrder = -10;
   });
+  t.rotation.z = (V.mdl.sky_rot || 0) * Math.PI / 180;      // the Level tab's sky turn
   V.sky = t; V.scene.add(t);
 }
 function buildProps() {
@@ -428,11 +467,18 @@ async function saveWater() {
 }
 
 /* ---------------------------------------------------------------- object markers */
+/* An object's HPR as the game turns it (vkMatrix::makeHPR): heading about Z, pitch about X,
+   roll about Y, in that nesting - three.js Euler order ZXY. */
+function setHPR(o, hpr) {
+  o.rotation.set((hpr[1] || 0) * Math.PI / 180, (hpr[2] || 0) * Math.PI / 180, (hpr[0] || 0) * Math.PI / 180, 'ZXY');
+}
+const SNAP = 22.5;          // Ctrl while turning: 22.5 degree steps
+const MARK = 0.25;          // marker size (a quarter of the first versions')
 const GEO = {
-  ball: new THREE.SphereGeometry(2.6, 14, 10),
-  cone: new THREE.ConeGeometry(2.2, 7, 12),
-  box: new THREE.BoxGeometry(3, 3, 3),
-  pin: new THREE.CylinderGeometry(0.25, 0.25, 1, 6).rotateX(Math.PI / 2).translate(0, 0, 0.5),
+  ball: new THREE.SphereGeometry(2.6 * MARK, 14, 10),
+  cone: new THREE.ConeGeometry(2.2 * MARK, 7 * MARK, 12),
+  box: new THREE.BoxGeometry(3 * MARK, 3 * MARK, 3 * MARK),
+  pin: new THREE.CylinderGeometry(0.1, 0.1, 1, 6).rotateX(Math.PI / 2).translate(0, 0, 0.5),
 };
 const matCache = {};
 function colMat(hex, sel) {
@@ -463,7 +509,7 @@ function buildMarkers() {
           m = new THREE.Group();
           for (const n of names) m.add(template(n).clone());
           m.position.copy(v);
-          if (hpr) m.rotation.z = hpr[0] * Math.PI / 180;
+          if (hpr) setHPR(m, hpr);
           m.traverse(o => { o.userData = { bi, fi }; });
           if (sel) {
             const bx = new THREE.Box3().setFromObject(m);
@@ -472,7 +518,7 @@ function buildMarkers() {
         } else if (hpr && b.kind !== 'Target' && b.kind !== 'Pfx') {
           m = new THREE.Mesh(GEO.cone, colMat(col, sel));
           m.position.copy(v).add(new THREE.Vector3(0, 0, 2));
-          m.rotation.z = hpr[0] * Math.PI / 180;   // cone points +Y at heading 0
+          setHPR(m, hpr);                          // cone points +Y at heading 0
         } else {
           m = new THREE.Mesh(GEO.ball, colMat(col, sel));
           m.position.copy(v).add(new THREE.Vector3(0, 0, 2));
@@ -520,6 +566,9 @@ function raycastWorld(e) {
 function pick(e) {
   if (V.placing) return;
   if (V.pickMode === 'ai') { V.ai.click(e); return; }
+  if (V.pickMode === 'prefabs') { placePrefabAt(e); return; }
+  if (e.ctrlKey && V.pickMode !== 'surfaces') { ctrlDuplicate(e); return; }
+  if (V.mixed) dropMixed();
   dropEverything();
   setRay(e);
   if (V.allMode) {
@@ -541,19 +590,19 @@ function pick(e) {
       const { bi, fi } = hits[0].object.userData;
       if (bi === undefined) return;
       V.selField = fi;
-      if (e.ctrlKey || e.shiftKey || e.metaKey) { select(bi, false, 'toggle'); V.dirtyMarkers = true; return; }
+      if (e.shiftKey || e.metaKey) { select(bi, false, 'toggle'); V.dirtyMarkers = true; return; }
       if (LV.sel !== bi) { if (LV.multi.has(bi)) { LV.sel = bi; renderObjList(); renderEditor(); updateSelInfo(); V.dirtyMarkers = true; } else select(bi); }
       else V.dirtyMarkers = true;
       return;
     }
-    if (LV.sel >= 0 && !(e.ctrlKey || e.shiftKey)) { select(-1); V.gizmo.detach(); }
+    if (LV.sel >= 0 && !e.shiftKey) { select(-1); V.gizmo.detach(); }
     return;
   }
   if (V.pickMode === 'props') {
     const h = ray.intersectObjects(V.props.children, true)[0];
     let o = h && h.object;
     while (o && !o.userData.prop) o = o.parent;
-    if (o && (e.ctrlKey || e.shiftKey) && V.propSel) {
+    if (o && e.shiftKey && V.propSel) {
       if (V.propSel.has(o)) V.propSel.delete(o); else V.propSel.add(o);
       if (V.selProp && !V.propSel.has(V.selProp)) V.propSel.add(V.selProp);
       showPropSel(); return;
@@ -574,6 +623,245 @@ function pick(e) {
   if (add && V.sel.has(r[0])) V.sel.delete(r[0]); else V.sel.set(r[0], { gi, start: r[1], n: r[2] });
   updateHighlight();
   renderWorldTab();
+}
+
+/* ---------------------------------------------------------------- Ctrl+click: a copy at the cursor */
+async function ctrlDuplicate(e) {
+  const nObj = LV.sel >= 0 ? LV.multi.size : 0;
+  const nProp = V.pickMode === 'props' && V.propSel ? V.propSel.size : 0;
+  if (V.mixed || nObj + nProp !== 1) return;                 // only with exactly one selected
+  const hit = raycastWorld(e);
+  if (!hit) return;
+  const q = hit.point;
+  if (nProp === 1) {
+    const o = [...V.propSel][0];
+    const at = new THREE.Vector3().setFromMatrixPosition(o.matrix);
+    const r = await call('prop_duplicate', LV.data.code, LV.data.mp, o.userData.prop.moff, [q.x - at.x, q.y - at.y, q.z - at.z]);
+    if (!r || r.error) return;
+    selectProp(null); await loadLevel(true); refreshState();
+    const n = V.props.children.find(c => c.userData.prop && c.userData.prop.moff === r.moff);
+    if (n) selectProp(n);
+    toast('Prop copied to the cursor');
+    return;
+  }
+  const b = LV.blocks[LV.sel];
+  const base = parseXYZ(getField(b, 'XYZ')) || parseXYZ(getField(b, 'LeftXYZ'));
+  if (!base) return;
+  const d = [q.x - base[0], q.y - base[1], q.z - (base[2] || 0)];
+  const c = { kind: b.kind, index: -1, pre: '\n', fields: b.fields.map(f => [...f]) };
+  for (const f of c.fields) if (POINT_KEYS.includes(f[0])) {
+    const p = parseXYZ(f[1]);
+    if (p) { p[0] += d[0]; p[1] += d[1]; if (p.length > 2) p[2] += d[2]; f[1] = p.map(fmt6).join(' '); }
+  }
+  const at = LV.sel + 1;
+  LV.blocks.splice(at, 0, c);
+  renumber();
+  select(at);                                                // the copy is selected, the original not
+  lvSetDirty(true); V.dirtyMarkers = true;
+  toast(`${b.kind} copied to the cursor (Save level keeps it)`);
+}
+
+/* ---------------------------------------------------------------- box select (Shift + drag) */
+function projectTo(v, r) {
+  const n = v.clone().project(V.camera);
+  if (n.z > 1 || n.z < -1) return null;
+  return [r.left + (n.x + 1) / 2 * r.width, r.top + (1 - n.y) / 2 * r.height];
+}
+function boxSelect(x0, y0, x1, y1) {
+  const r = V.renderer.domElement.getBoundingClientRect();
+  const [lx, hx, ly, hy] = [Math.min(x0, x1), Math.max(x0, x1), Math.min(y0, y1), Math.max(y0, y1)];
+  const inside = v => { const s = projectTo(v, r); return s && s[0] >= lx && s[0] <= hx && s[1] >= ly && s[1] <= hy; };
+  const objs = [];
+  if (V.markers.visible) LV.blocks.forEach((b, bi) => {
+    if (LV.hidden.has(dispKind(b))) return;
+    for (const f of b.fields) if (POINT_KEYS.includes(f[0])) {
+      const p = parseXYZ(f[1]);
+      if (p && inside(new THREE.Vector3(p[0], p[1], (p[2] || 0) + 2))) { objs.push(bi); return; }
+    }
+  });
+  const props = V.props.visible ? V.props.children.filter(o => o.userData.prop && inside(new THREE.Vector3().setFromMatrixPosition(o.matrix))) : [];
+  if (V.mixed) dropMixed();
+  if (!objs.length && !props.length) { toast('Nothing inside the box'); return; }
+  if (!props.length) {
+    if (V.pickMode !== 'objects') switchSub('objects');
+    LV.xsel = null; LV.multi = new Set(objs); LV.sel = objs[objs.length - 1]; LV.anchor = LV.sel;
+    renderObjList(); renderEditor(); updateSelInfo(); drawMap(); V.dirtyMarkers = true;
+  } else if (!objs.length) {
+    if (V.pickMode !== 'props') switchSub('props');
+    V.propSel = new Set(props); showPropSel();
+  } else {
+    // objects and props together: one gizmo at their centre moves (and turns) all of them
+    if (V.pickMode !== 'objects') switchSub('objects');
+    LV.xsel = null; LV.multi = new Set(objs); LV.sel = objs[objs.length - 1]; LV.anchor = LV.sel;
+    V.propSel = new Set(props); V.mixed = true;
+    clearPropBoxes();
+    for (const o of props) {
+      const bx = new THREE.BoxHelper(o, 0xffd23f); bx.material.depthTest = false; bx.renderOrder = 10;
+      V.scene.add(bx); V.propBoxes.push(bx);
+    }
+    renderObjList(); renderEditor(); updateSelInfo(); drawMap(); V.dirtyMarkers = true;
+    attachMixedGizmo();
+    renderWorldTab();
+  }
+  toast(`Selected ${objs.length} object${objs.length === 1 ? '' : 's'}` + (props.length ? ` and ${props.length} prop${props.length === 1 ? '' : 's'}` : '') + '. Shift+P makes a prefab of them.');
+}
+function mixedPoints() {
+  const pts = [];
+  for (const bi of LV.multi) {
+    const b = LV.blocks[bi]; if (!b) continue;
+    const p = parseXYZ(getField(b, 'XYZ')) || parseXYZ(getField(b, 'LeftXYZ'));
+    if (p) pts.push(new THREE.Vector3(p[0], p[1], p[2] || 0));
+  }
+  for (const o of V.propSel || []) pts.push(new THREE.Vector3().setFromMatrixPosition(o.matrix));
+  return pts;
+}
+function attachMixedGizmo() {
+  const pts = mixedPoints();
+  if (!pts.length) { V.gizmo.detach(); return; }
+  const c = pts.reduce((a, p) => a.add(p), new THREE.Vector3()).multiplyScalar(1 / pts.length);
+  V.gizmoTarget.position.copy(c); V.gizmoTarget.quaternion.identity(); V.gizmoTarget.scale.set(1, 1, 1);
+  V.gizmoTarget.updateMatrixWorld();
+  if (V.gizmo.mode === 'scale') V.gizmo.setMode('translate');
+  V.gizmo.attach(V.gizmoTarget);
+}
+function dropMixed() {
+  V.mixed = false; V.mix0 = null;
+  clearPropBoxes(); V.propSel = new Set();
+  V.gizmo.detach();
+}
+function mixedDrag(start) {
+  V.gizmoTarget.updateMatrixWorld();
+  if (start) {
+    V.M0 = V.gizmoTarget.matrixWorld.clone();
+    V.mix0 = { blocks: [...LV.multi].map(bi => [bi, LV.blocks[bi].fields.map(f => [...f])]),
+               props: new Map([...V.propSel].map(o => [o, o.matrix.clone()])) };
+    return;
+  }
+  if (!V.M0 || !V.mix0) return;
+  V.M0 = null;
+  V.propM0 = V.mix0.props;
+  commitProps().then(() => { if (V.mixed) attachMixedGizmo(); });
+  V.mix0 = null;
+  lvSetDirty(true); renderEditor(); renderObjList(); drawMap();
+}
+function mixedChange() {
+  if (!V.M0 || !V.mix0) return;
+  V.gizmoTarget.updateMatrixWorld();
+  const W = V.gizmoTarget.matrixWorld.clone().multiply(V.M0.clone().invert());
+  for (const [o, m0] of V.mix0.props) { o.matrix.copy(propDragMatrix(m0)); o.updateMatrixWorld(true); }
+  const dh = Math.atan2(W.elements[1], W.elements[0]) * 180 / Math.PI;     // the turn about Z
+  for (const [bi, f0] of V.mix0.blocks) {
+    const b = LV.blocks[bi]; if (!b) continue;
+    b.fields.forEach((f, k) => {
+      if (POINT_KEYS.includes(f[0])) {
+        const p = parseXYZ(f0[k][1]); if (!p) return;
+        const v = new THREE.Vector3(p[0], p[1], p[2] || 0).applyMatrix4(W);
+        f[1] = [v.x, v.y, v.z].map(fmt6).join(' ');
+      } else if (f[0] === 'HPR' && V.gizmo.mode === 'rotate') {
+        const h = parseXYZ(f0[k][1]); if (!h) return;
+        h[0] = ((h[0] + dh + 180) % 360 + 360) % 360 - 180;
+        f[1] = h.map(fmt6).join(' ');
+      }
+    });
+  }
+  updatePropBoxes();
+  V.dirtyMarkers = true;
+}
+
+/* ---------------------------------------------------------------- prefabs */
+function startPrefab() {
+  const objs = LV.sel >= 0 ? [...LV.multi] : [];
+  const props = (V.mixed || V.pickMode === 'props') && V.propSel ? [...V.propSel] : [];
+  if (objs.length + props.length < 2) { toast('Select more than one object first (Shift+click, or Shift+drag a box)', true); return; }
+  V.prefabDraft = { objs, props };
+  renderWorldTab();
+  document.querySelector('#sideTabs [data-tab="world"]')?.click();
+  setTimeout(() => { const i = document.getElementById('prefabName'); if (i) { i.focus(); i.select(); } }, 50);
+}
+async function createPrefab(name) {
+  const D = V.prefabDraft; if (!D) return;
+  const pts = [];
+  const items = [];
+  for (const bi of D.objs) { const b = LV.blocks[bi]; if (!b) continue; const p = parseXYZ(getField(b, 'XYZ')) || parseXYZ(getField(b, 'LeftXYZ')); if (p) pts.push(p); }
+  for (const o of D.props) { const t = new THREE.Vector3().setFromMatrixPosition(o.matrix); pts.push([t.x, t.y, t.z]); }
+  if (!pts.length) return;
+  const c = [0, 1, 2].map(k => pts.reduce((a, p) => a + (p[k] || 0), 0) / pts.length);
+  for (const bi of D.objs) {
+    const b = LV.blocks[bi]; if (!b) continue;
+    items.push({ type: 'object', kind: b.kind, fields: b.fields.map(f => {
+      if (!POINT_KEYS.includes(f[0])) return [...f];
+      const p = parseXYZ(f[1]); if (!p) return [...f];
+      return [f[0], p.map((v, k) => fmt6(v - (c[k] || 0))).join(' ')];
+    }) });
+  }
+  for (const o of D.props) {
+    const m = o.matrix.clone();
+    m.elements[12] -= c[0]; m.elements[13] -= c[1]; m.elements[14] -= c[2];
+    items.push({ type: 'prop', code: LV.data.code, model: o.userData.prop.model, m: rowsOf(m) });
+  }
+  const r = await call('prefab_save', name || 'New Prefab', items);
+  if (!r || r.error) return;
+  V.prefabDraft = null;
+  V.prefabs = r.prefabs;
+  toast(`Prefab "${name}" made (${items.length} pieces): find it under Click picks \u2192 Prefabs`);
+  window.V3D.setPickMode('prefabs');
+}
+async function placePrefabAt(e) {
+  const P = V.prefabPlacing; if (!P) return;
+  const hit = raycastWorld(e); if (!hit) return;
+  const q = [hit.point.x, hit.point.y, hit.point.z];
+  const blocks = [];
+  for (const it of P.items) if (it.type === 'object') {
+    blocks.push({ kind: it.kind, index: -1, pre: '\n', fields: it.fields.map(f => {
+      if (!POINT_KEYS.includes(f[0])) return [...f];
+      const p = parseXYZ(f[1]); if (!p) return [...f];
+      return [f[0], p.map((v, k) => fmt6(v + (q[k] || 0))).join(' ')];
+    }) });
+  }
+  const props = P.items.filter(it => it.type === 'prop');
+  if (blocks.length) {
+    const at = LV.blocks.length;
+    LV.blocks.push(...blocks);
+    renumber();
+    LV.multi = new Set(blocks.map((_b, k) => at + k)); LV.sel = at + blocks.length - 1;
+    lvSetDirty(true); renderObjList(); renderEditor(); updateSelInfo(); drawMap(); V.dirtyMarkers = true;
+  }
+  if (props.length) {
+    setStatus(`Placing ${props.length} prop${props.length === 1 ? '' : 's'}\u2026`);
+    try {
+      for (const it of props) {
+        const m = fromRows(it.m);
+        m.elements[12] += q[0]; m.elements[13] += q[1]; m.elements[14] += q[2];
+        await call('prop_add', LV.data.code, LV.data.mp, it.code, it.model, rowsOf(m), false);
+      }
+    } finally { setStatus(''); }
+    await loadLevel(true); refreshState();
+  }
+  toast(`"${P.name}" placed` + (blocks.length ? ` (${blocks.length} objects: Save level keeps them)` : '') + '. Click again for another copy, Esc to stop.');
+}
+function prefabsPanel() {
+  const sec = section('Prefabs');
+  const list = el('div', { class: 'proplist' });
+  const fill = () => {
+    list.innerHTML = '';
+    const all = V.prefabs || [];
+    if (!all.length) list.append(el('p', { class: 'hint' }, 'No prefabs yet. Select several objects and props (Shift+click, or Shift+drag a box), then Shift+P.'));
+    for (const pf of all) {
+      const nO = pf.items.filter(i => i.type === 'object').length, nP = pf.items.length - nO;
+      list.append(el('div', { class: 'row gap proprow' + (V.prefabPlacing && V.prefabPlacing.name === pf.name ? ' on' : '') },
+        el('span', { class: 'link', style: 'flex:1', title: 'Click, then click in the world to place a copy', onclick: () => { V.prefabPlacing = pf; renderWorldTab(); toast(`Click in the world to place "${pf.name}"; Esc to stop`); } },
+          `${pf.name}`, el('span', { class: 'dim small' }, `  ${nO} objects \u00b7 ${nP} props`)),
+        el('button', { class: 'danger', title: 'Delete this prefab', onclick: async () => {
+          if (!confirm(`Delete the prefab "${pf.name}"?`)) return;
+          const r = await call('prefab_delete', pf.name);
+          if (r && !r.error) { V.prefabs = r.prefabs; if (V.prefabPlacing && V.prefabPlacing.name === pf.name) V.prefabPlacing = null; renderWorldTab(); }
+        } }, '\u00d7')));
+    }
+  };
+  if (!V.prefabs) call('prefab_list').then(r => { V.prefabs = (r && r.prefabs) || []; fill(); }); else fill();
+  sec.append(list, el('p', { class: 'hint' }, V.prefabPlacing ? `Placing "${V.prefabPlacing.name}": click in the world for a copy at that spot; Esc to stop. Objects need Save level; props are saved straight away (models from other levels are copied in).`
+    : 'Pick a prefab, then click in the world to place copies. Prefabs are kept for every level.'));
+  return sec;
 }
 
 /* ---------------------------------------------------------------- props (placed _ext models) */
@@ -878,7 +1166,7 @@ function selectedPointField() {
   return i >= 0 ? i : b.fields.findIndex(f => POINT_KEYS.includes(f[0]));
 }
 function placeGizmo() {
-  if (V.pickMode !== 'objects' || V.placing) return;
+  if (V.pickMode !== 'objects' || V.placing || V.mixed) return;
   const fi = selectedPointField();
   if (fi < 0) { V.gizmo.detach(); return; }
   const b = LV.blocks[LV.sel];
@@ -887,7 +1175,7 @@ function placeGizmo() {
   if (!V.gizmo.dragging) {
     V.gizmoTarget.position.set(p[0], p[1], (p[2] || 0) + 2);
     const hpr = parseXYZ(getField(b, 'HPR'));
-    V.gizmoTarget.rotation.set(0, 0, hpr && b.fields[fi][0] === 'XYZ' ? hpr[0] * Math.PI / 180 : 0);
+    setHPR(V.gizmoTarget, hpr && b.fields[fi][0] === 'XYZ' ? hpr : [0, 0, 0]);
     V.gizmoTarget.scale.set(1, 1, 1);
   }
   if (V.gizmo.mode === 'scale') V.gizmo.setMode('translate');
@@ -905,6 +1193,7 @@ function groundZ(x, y, fromZ) {
 }
 function onGizmoDrag(start) {
   if (V.placing) return;
+  if (V.mixed) { mixedDrag(start); return; }
   if (V.pickMode === 'props' && V.propSel && V.propSel.size) {
     V.gizmoTarget.updateMatrixWorld();
     if (start) { V.M0 = V.gizmoTarget.matrixWorld.clone(); V.propM0 = new Map([...V.propSel].map(o => [o, o.matrix.clone()])); }
@@ -920,6 +1209,7 @@ function onGizmoDrag(start) {
 }
 function onGizmoChange() {
   if (V.placing) return;
+  if (V.mixed) { mixedChange(); return; }
   if (V.pickMode === 'props') {
     if (V.propM0 && V.M0) {
       for (const [o, m0] of V.propM0) { o.matrix.copy(propDragMatrix(m0)); o.updateMatrixWorld(true); }
@@ -940,10 +1230,13 @@ function onGizmoChange() {
   if (V.gizmo.mode === 'rotate') {
     const hf = b.fields.find(x => x[0] === 'HPR');
     if (hf && f[0] === 'XYZ') {
-      const hpr = parseXYZ(hf[1]) || [0, 0, 0];
-      let h = V.gizmoTarget.rotation.z * 180 / Math.PI;
-      h = ((h + 180) % 360 + 360) % 360 - 180;
-      hf[1] = [h, hpr[1] || 0, hpr[2] || 0].map(fmt6).join(' ');
+      const e = new THREE.Euler().setFromQuaternion(V.gizmoTarget.quaternion, 'ZXY');
+      const deg = r => {
+        let d = r * 180 / Math.PI;
+        if (V.ctrl) d = Math.round(d / SNAP) * SNAP;               // Ctrl: world steps of 22.5
+        return ((d + 180) % 360 + 360) % 360 - 180;
+      };
+      hf[1] = [deg(e.z), deg(e.x), deg(e.y)].map(fmt6).join(' ');
       lvSetDirty(true); V.dirtyMarkers = true;
     }
     return;
@@ -1210,12 +1503,23 @@ function renderWorldTab() {
     box.append(leg);
   }
   box.append(section('Click picks',
-    seg([['all', 'All'], ['objects', 'Objects'], ['surfaces', 'Surfaces'], ['props', 'Props'], ['water', 'Water'], ['ai', 'AI lines']], V.allMode ? 'all' : V.pickMode, m => window.V3D.setPickMode(m)),
+    seg([['all', 'All'], ['objects', 'Objects'], ['surfaces', 'Surfaces'], ['props', 'Props'], ['water', 'Water'], ['ai', 'AI lines'], ['prefabs', 'Prefabs']], V.allMode ? 'all' : V.pickMode, m => window.V3D.setPickMode(m)),
     V.allMode ? el('p', { class: 'hint' }, `All: a click picks whatever is under the cursor (object, prop or surface) and the panel below follows it (now: ${V.pickMode}). Ctrl+A selects everything: objects, surfaces and props.`) : null,
     V.pickMode === 'objects' ? el('div', {}, check('Snap objects to the ground while dragging', V.snap, v => V.snap = v),
       el('p', { class: 'hint' }, 'Click a marker or model, then G move / R turn (heading). Edits go in the Objects list; Save level writes them.')) : ''));
 
   if (V.pickMode === 'ai') box.append(section('AI driving lines', V.ai.panel()));
+  if (V.prefabDraft) {
+    const name = el('input', { id: 'prefabName', value: 'New Prefab', style: 'width:100%' });
+    name.onkeydown = ev => { ev.stopPropagation(); if (ev.key === 'Enter') createPrefab(name.value.trim() || 'New Prefab'); };
+    box.append(section(`New prefab (${V.prefabDraft.objs.length} objects, ${V.prefabDraft.props.length} props)`, name,
+      el('div', { class: 'row gap', style: 'margin-top:6px' },
+        el('button', { class: 'primary', onclick: () => createPrefab(name.value.trim() || 'New Prefab') }, 'Create Prefab'),
+        el('button', { onclick: () => { V.prefabDraft = null; renderWorldTab(); } }, 'Cancel'))));
+  }
+  if (V.pickMode === 'prefabs') box.append(prefabsPanel());
+  if (V.mixed) box.append(section(`${LV.multi.size} objects and ${V.propSel.size} props selected`,
+    el('p', { class: 'hint' }, 'G move / R turn (about Z) / move them all together; the props are saved when you let go, the objects with Save level. Shift+P makes a prefab of them. Esc drops the selection.')));
 
   if (V.everything) {
     box.append(section('Everything selected',
@@ -1516,6 +1820,10 @@ window.V3D = {
     V.renderer.domElement.focus();
     await loadLevel();
   },
+  setSkyRot(deg) {
+    if (V.mdl) V.mdl.sky_rot = deg;
+    if (V.sky) V.sky.rotation.z = deg * Math.PI / 180;
+  },
   // a new sky dome: only the sky is built again (the view, camera and selection stay)
   async skyChanged() {
     if (!V.visible || !LV.data) return;
@@ -1542,6 +1850,7 @@ window.V3D = {
     if (V.pickMode !== 'ai' || V.allMode) window.V3D.setPickMode('ai');
     await V.ai.selectByName(LV.data.code, name);
   },
+  prefab: () => startPrefab(),
   hasPropSel: () => !!(V.visible && V.pickMode === 'props' && V.propSel && V.propSel.size),
   deleteProps: () => deletePropSelection(),
   async selectPropsAt(moffs) {
@@ -1564,6 +1873,8 @@ window.V3D = {
   },
   _switch(m) {
     cancelPlacing();
+    if (V.mixed) dropMixed();
+    V.prefabPlacing = null;
     if (V.selProp) selectProp(null);
     if (V.pickMode === 'ai' && m !== 'ai') { V.ai.leave(); V.track.visible = V.show.track; }
     V.pickMode = m; V.gizmo && V.gizmo.detach(); clearSurfaceSel();

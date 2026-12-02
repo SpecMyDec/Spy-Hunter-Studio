@@ -254,6 +254,18 @@ class Project:
                 repl['SLUS_200.56'] = new
                 if progress:
                     progress(f'Objectives: own lists for {", ".join(sorted(obj))}')
+        from . import leveldraw
+        ld = leveldraw.normalize(self.settings.get('leveldraw') or {})
+        ld_on = bool(ld)
+        if ld_on:
+            # draw distance and sky turn per level (leveldraw.py), into the built disc only
+            from . import debugmod
+            orig = self.read('SLUS_200.56', original=True)
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            repl['SLUS_200.56'] = leveldraw.patch(elf, orig, ld,
+                                                  debugmod.dd_on_address() if self.settings.get('debug_mod') else None)
+            if progress:
+                progress(f'Draw distance / sky turn for {", ".join(sorted(ld))}')
         am = self.audio_mods()
         if am:
             from . import audio
@@ -272,9 +284,58 @@ class Project:
             # the built disc only (the workspace copy of the program is left as it is)
             from . import debugmod
             elf = repl.get(debugmod.ELF_NAME) or self.read(debugmod.ELF_NAME, original=True)
-            repl[debugmod.ELF_NAME] = debugmod.patch(elf)
+            repl[debugmod.ELF_NAME] = debugmod.patch(elf, external_dd=ld_on)
             if progress:
                 progress('Debug mod on: d-pad Up no-clip, Down free camera, Left freeze time, Right freeze camera, R3 uncapped framerate, L3 double draw distance')
         out = self.settings['out_iso']
-        rep = isomod.build(self.settings['iso'], out, repl, progress)
+        bak = self.backup_output(progress)
+        try:
+            rep = isomod.build(self.settings['iso'], out, repl, progress)
+        except Exception:
+            if bak and not os.path.exists(out):          # the build failed: the last disc comes back
+                os.replace(bak, out)
+            raise
         return out, rep
+
+    BACKUPS_KEPT = 5
+
+    def backups_dir(self):
+        return os.path.join(os.path.dirname(os.path.abspath(self.settings['out_iso'])), 'ISO backups')
+
+    def backups(self):
+        """The kept earlier builds, newest first: [(path, mtime, size)]."""
+        d = self.backups_dir()
+        if not os.path.isdir(d):
+            return []
+        out = []
+        for n in os.listdir(d):
+            if n.lower().endswith('.iso'):
+                f = os.path.join(d, n)
+                out.append((f, os.path.getmtime(f), os.path.getsize(f)))
+        return sorted(out, key=lambda x: -x[1])
+
+    def backup_output(self, progress=None):
+        """Before a build: the current modded ISO is moved (not copied: same drive, instant)
+        into 'ISO backups' beside it; only the newest BACKUPS_KEPT are kept."""
+        import time
+        out = self.settings['out_iso']
+        if not out or not os.path.isfile(out):
+            return None
+        d = self.backups_dir()
+        os.makedirs(d, exist_ok=True)
+        stem = os.path.splitext(os.path.basename(out))[0]
+        stamp = time.strftime('%Y-%m-%d %H-%M-%S', time.localtime(os.path.getmtime(out)))
+        dst = os.path.join(d, f'{stem} {stamp}.iso')
+        k = 2
+        while os.path.exists(dst):
+            dst = os.path.join(d, f'{stem} {stamp} ({k}).iso')
+            k += 1
+        os.replace(out, dst)
+        for f, _t, _s in self.backups()[self.BACKUPS_KEPT:]:
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+        if progress:
+            progress(f'The last modded ISO was kept in "ISO backups" ({os.path.basename(dst)})')
+        return dst

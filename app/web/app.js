@@ -70,6 +70,7 @@ function showPage(name) {
   $$('nav a').forEach(a => a.classList.toggle('active', a.dataset.page === name));
   $$('.page').forEach(p => p.classList.toggle('active', p.id === 'page-' + name));
   if (pageInit[name] && !pageInit[name].done) { pageInit[name].done = true; pageInit[name](); }
+  if (name === 'build') renderBackups();
   if (name === 'levels') requestAnimationFrame(() => { resizeMap(); });
 }
 
@@ -93,7 +94,25 @@ async function build() {
       log.textContent = saved + j.log.join('\n');
       if (j.done) { toast(j.error ? 'Build failed' : 'Modded ISO built', !!j.error); break; }
     }
-  } finally { $$('#btnBuild,#btnBuild2').forEach(b => b.disabled = false); }
+  } finally { $$('#btnBuild,#btnBuild2').forEach(b => b.disabled = false); renderBackups(); }
+}
+/* the kept earlier builds (ISO backups) */
+async function renderBackups() {
+  const box = $('#bakList'); if (!box) return;
+  const r = await call('iso_backups');
+  box.innerHTML = '';
+  if (!r || r.error) return;
+  if (!r.backups.length) { box.append(el('span', { class: 'dim' }, 'None yet: each build keeps the previous modded ISO here.')); return; }
+  for (const b of r.backups) {
+    const when = new Date(b.time * 1000).toLocaleString();
+    box.append(el('div', { class: 'row gap', style: 'margin:2px 0' },
+      el('span', { style: 'flex:1' }, when, el('span', { class: 'dim' }, `  ${(b.size / 1048576).toFixed(0)} MB \u00b7 ${b.name}`)),
+      el('button', { onclick: async () => {
+        if (!confirm(`Make the build from ${when} the modded ISO again? The current one is kept in the backups instead.`)) return;
+        const x = await call('iso_backup_restore', b.path);
+        if (x && !x.error) { toast('Restored: Play modded starts that build'); renderBackups(); }
+      } }, 'Restore')));
+  }
 }
 async function play(which) {
   const r = await call('play', which);
@@ -589,6 +608,29 @@ async function renderLevelSettings(force = false) {
     el('div', { class: 'row gap' }, el('button', { disabled: !sunMod, onclick: async () => { await apply('level_sun_set', null); toast('Sun back to the game\u2019s'); } }, 'Game default')),
     el('p', { class: 'hint' }, 'Lights the cars, props and targets. The road and buildings have their lighting baked into their vertex colours, so the sun does not change them. Shade = the light on the sides facing away from the sun. Strength above 1 may wash colours out.')));
 
+  // draw distance and sky turn (leveldraw.py)
+  {
+    const D = { ...(S.draw || { dist: 1, sky_rot: 0 }) };
+    const save = async () => {
+      const r = await call('level_draw_set', code, D.dist, D.sky_rot);
+      if (r && !r.error) { S.draw = r.draw; refreshState(); }
+    };
+    const dS = el('input', { type: 'range', min: 1, max: 5, step: 0.25, value: D.dist, style: 'flex:1' });
+    const dV = el('span', { class: 'small', style: 'width:42px' }, `${D.dist}x`);
+    dS.oninput = () => { D.dist = +dS.value; dV.textContent = `${D.dist}x`; };
+    dS.onchange = save;
+    const rS = el('input', { type: 'range', min: 0, max: 359, step: 1, value: D.sky_rot, style: 'flex:1' });
+    const rV = el('span', { class: 'small', style: 'width:42px' }, `${D.sky_rot}°`);
+    rS.oninput = () => { D.sky_rot = +rS.value; rV.textContent = `${D.sky_rot}°`; if (window.V3D) V3D.setSkyRot(D.sky_rot); };
+    rS.onchange = save;
+    box.append(sec('View',
+      el('div', { class: 'row gap' }, el('span', { class: 'small', style: 'width:110px' }, 'Draw distance'), dS, dV),
+      el('div', { class: 'row gap' }, el('span', { class: 'small', style: 'width:110px' }, 'Sky turn'), rS, rV),
+      el('div', { class: 'row gap' }, el('button', { disabled: D.dist === 1 && !D.sky_rot, onclick: async () => {
+        D.dist = 1; D.sky_rot = 0; dS.value = 1; rS.value = 0; dV.textContent = '1x'; rV.textContent = '0°';
+        if (window.V3D) V3D.setSkyRot(0); await save(); } }, 'Game default')),
+      el('p', { class: 'hint' }, 'Draw distance: how far the level, its fog and the camera’s far clip reach (like the debug mod’s far view, which doubles it again). Far views draw more and can slow the game down; 2-player keeps the game’s. Sky turn: the sky dome turned about the up axis (the 3D view shows it). Both go into the disc when you build it.')));
+  }
   const objBox = el('div', {});
   box.append(objBox);
   renderObjectives(objBox, code);
@@ -880,16 +922,59 @@ function renderEditor() {
     const p = parseXYZ(getField(b, 'XYZ'));
     if (p) call('ai_snap', LV.data.code, p[0], p[1], p[2] || 0).then(r => {
       if (r && !r.error) info.textContent = r.distance < 0.5 ? `on ${r.segment}` : `nearest line: ${r.segment}, ${r.distance} units away`;
+      if (r && !r.error && r.distance > TRIG_FAR) box.insertBefore(el('div', { class: 'warnline' },
+        `⚠ ${Math.round(r.distance)} units from the nearest AI line: the vehicle joins ${r.segment} wherever that is.`), info.parentNode.nextSibling);
     });
+  }
+  // the game moves every trigger of these kinds onto the nearest AI driving line and fires
+  // it only when the player, driving along that line, passes that point
+  // (ShPathSegment::XYZtoPosition + checkTriggers on the player's own segment)
+  const trigKeys = new Set(['TrigXYZ', 'BreakOffTrigXYZ']);
+  if (SPLINE_TRIG.has(b.kind) && b.fields.some(f => trigKeys.has(f[0]))) {
+    const tbox = el('div', { style: 'margin-top:8px' });
+    const tinfo = el('div', { class: 'small dim' });
+    tbox.append(el('div', { class: 'row gap' },
+      el('button', { title: 'Move every trigger point of this object onto the nearest AI driving line (where the game puts it anyway)', onclick: async () => {
+        let n = 0;
+        for (const f of b.fields) {
+          if (!trigKeys.has(f[0])) continue;
+          const p = parseXYZ(f[1]); if (!p) continue;
+          const r = await call('ai_snap', LV.data.code, p[0], p[1], p[2] || 0, true);
+          if (!r || r.error) return;
+          f[1] = r.xyz.map(fmt6).join(' '); n++;
+        }
+        changed(); renderEditor();
+        toast(`${n} trigger point${n === 1 ? '' : 's'} put on the nearest AI line`);
+      } }, 'Snap triggers to AI line')), tinfo);
+    box.append(tbox);
+    (async () => {
+      const lines = [];
+      let far = null;
+      for (const f of b.fields) {
+        if (!trigKeys.has(f[0])) continue;
+        const p = parseXYZ(f[1]); if (!p) continue;
+        const r = await call('ai_snap', LV.data.code, p[0], p[1], p[2] || 0, true);
+        if (!r || r.error) return;
+        lines.push(`${f[0]}: ${r.distance < 1 ? 'on' : Math.round(r.distance) + ' units from'} ${r.segment}`);
+        if (r.distance > TRIG_FAR && (!far || r.distance > far.distance)) far = r;
+      }
+      tinfo.textContent = lines.join(' · ');
+      if (far) tbox.prepend(el('div', { class: 'warnline' },
+        `⚠ A trigger is ${Math.round(far.distance)} units from the nearest AI line. The game moves each trigger onto the nearest AI driving line (here ${far.segment}) and fires it only when you drive along that line past that point, so this one may never fire. Put it on a road you drive that has an AI line (Snap triggers to AI line), or draw an AI line there (Click picks: AI lines).`));
+    })();
   }
   box.append(el('div', { class: 'row gap', style: 'margin-top:10px' },
     el('button', { onclick: duplicateSel }, 'Duplicate'),
     el('button', { class: 'danger', onclick: deleteSel }, 'Delete'),
     el('button', { onclick: () => frameSel() }, 'Frame')));
   box.append(el('p', { class: 'hint' },
-    'XYZ = position (Z is height), HPR = heading/pitch/roll in degrees, TrigXYZ = where the player must reach before this object appears (the square markers). New objects get the next free number of their kind.'));
+    'XYZ = position (Z is height), HPR = heading/pitch/roll in degrees, TrigXYZ = where the player must reach before this object appears (the square markers). For enemies, traffic, targets, weapons, effects and planes the game moves the trigger onto the nearest AI driving line: it fires when you drive along that line past that point. New objects get the next free number of their kind.'));
 }
 function changed() { lvSetDirty(true); renderObjList(); drawMap(); }
+/* block kinds whose TrigXYZ the game ties to an AI line (spline triggers), and how far
+   from a line a point may be before the editor warns */
+const SPLINE_TRIG = new Set(['AI', 'Target', 'Weapon', 'Pfx', 'Plane', 'Animation', 'Splash']);
+const TRIG_FAR = 40;
 
 function duplicateSel() {
   if (LV.sel < 0) return;
@@ -1102,6 +1187,7 @@ function setupMap() {
     if (e.key === 'Delete' && LV.sel >= 0) { deleteSel(); e.preventDefault(); }
     else if (e.key === 'Delete' && LV.xsel && LV.xmulti.size && !(window.V3D && V3D.handlesKey())) { deleteExtras(); e.preventDefault(); }
     if ((e.key === 'd' || e.key === 'D') && e.ctrlKey) { duplicateSel(); e.preventDefault(); }
+    if (e.key === 'P' && e.shiftKey && window.V3D && V3D.isVisible() && !V3D.handlesKey()) { V3D.prefab(); e.preventDefault(); }
     if ((e.key === 'a' || e.key === 'A') && e.ctrlKey) {
       e.preventDefault();
       if (window.V3D && V3D.isVisible() && V3D.selectAll()) return;      // 3D: by the Click picks mode

@@ -433,6 +433,11 @@ class Api(MediaMixin):
         if code == MISSION and self._p.mission_on():
             self._p.write(f'{MISSION}/OBJECTS.TXT', self._blank_mission())
             self._sync_mission_sky()
+        _ld = dict(self._p.settings.get('leveldraw') or {})
+        if code in _ld:                          # draw distance and sky turn too
+            del _ld[code]
+            self._p.set('leveldraw', _ld)
+            reverted.append('draw distance')
         _ob = dict(self._p.settings.get('objectives') or {})
         if code in _ob:                          # the level's own objectives list goes too
             del _ob[code]
@@ -506,7 +511,7 @@ class Api(MediaMixin):
             dp = self._level_arcs(code)[0][1]
             return {'mission': True, 'shared_with': 'KW1',
                     'sun': M.sun_get(self._p.read(dp)), 'sun_default': M.sun_get(self._p.read(dp, original=True)),
-                    'texts': self.mission_get()}
+                    'texts': self.mission_get(), 'draw': self._draw_of(code)}
         mi, mo = M.music_get(elf, code), M.music_get(orig, code)
         sky, sky0 = M.sky_get(elf, code), M.sky_get(orig, code)
         dp = self._level_arcs(code)[0][1]
@@ -520,7 +525,76 @@ class Api(MediaMixin):
             'weapons_default': dict(zip([k for k, *_r in M.SLOTS], M.VANILLA[code])),
             'slots': [[k, label, opts] for k, _off, label, opts in M.SLOTS],
             'ammo_default': {k: M.vanilla_ammo(code, k, slots.get(k)) for k in M.AMMO},
+            'draw': self._draw_of(code),
         }
+
+    def _draw_of(self, code):
+        v = (self._p.settings.get('leveldraw') or {}).get(code) or {}
+        return {'dist': float(v.get('dist') or 1), 'sky_rot': int(v.get('sky_rot') or 0)}
+
+    @safe
+    def level_draw_set(self, code, dist=None, sky_rot=None):
+        """Draw distance (1-5x) and sky dome turn (0-359 degrees) of a level (leveldraw.py,
+        patched into the built disc)."""
+        from . import leveldraw
+        allv = dict(self._p.settings.get('leveldraw') or {})
+        cur = dict(allv.get(code) or {})
+        if dist is not None:
+            cur['dist'] = dist
+        if sky_rot is not None:
+            cur['sky_rot'] = sky_rot
+        allv[code] = cur
+        self._p.set('leveldraw', leveldraw.normalize(allv))
+        return {'ok': True, 'draw': self._draw_of(code)}
+
+    # ------------------------------------------------------------ ISO backups (the last 5 builds)
+    @safe
+    def iso_backups(self):
+        return {'backups': [{'path': f, 'name': os.path.basename(f), 'time': t, 'size': s} for f, t, s in self._p.backups()],
+                'kept': self._p.BACKUPS_KEPT, 'out': self._p.settings.get('out_iso'),
+                'out_exists': bool(self._p.settings.get('out_iso')) and os.path.isfile(self._p.settings['out_iso'])}
+
+    @safe
+    def iso_backup_restore(self, path):
+        """An earlier build becomes the modded ISO again (Play modded starts it); the current
+        one goes into the backups in its place."""
+        if self._job.get('running'):
+            return {'error': 'A build is running'}
+        path = os.path.abspath(path)
+        if path not in {os.path.abspath(f) for f, _t, _s in self._p.backups()}:
+            return {'error': 'Not one of the kept ISOs'}
+        out = self._p.settings['out_iso']
+        tmp = path + '.restore'
+        os.replace(path, tmp)
+        try:
+            self._p.backup_output()
+        finally:
+            os.replace(tmp, out)
+        return self.iso_backups()
+
+    # ------------------------------------------------------------ prefabs (groups of objects and props)
+    @safe
+    def prefab_list(self):
+        return {'prefabs': list(self._p.settings.get('prefabs') or [])}
+
+    @safe
+    def prefab_save(self, name, items):
+        """A prefab: objects (kind + fields, points relative to the group's centre) and props
+        (source level, model, matrix relative to the centre). Same name = replaced."""
+        name = (str(name or '').strip() or 'New Prefab')[:60]
+        items = [i for i in (items or []) if isinstance(i, dict) and i.get('type') in ('object', 'prop')]
+        if len(items) < 2:
+            return {'error': 'A prefab needs at least two objects'}
+        allp = [p for p in (self._p.settings.get('prefabs') or []) if p.get('name') != name]
+        allp.append({'name': name, 'items': items})
+        self._p.set('prefabs', allp)
+        return {'ok': True, 'prefabs': allp}
+
+    @safe
+    def prefab_delete(self, name):
+        allp = [p for p in (self._p.settings.get('prefabs') or []) if p.get('name') != name]
+        self._p.set('prefabs', allp)
+        return {'ok': True, 'prefabs': allp}
 
     # ------------------------------------------------------------ objectives per level
     @safe
@@ -997,11 +1071,14 @@ class Api(MediaMixin):
         return r
 
     @safe
-    def ai_snap(self, code, x, y, z):
+    def ai_snap(self, code, x, y, z, use3d=False):
         """The nearest point on the level's AI lines to (x, y, z): position, the heading
         an object there faces when it drives along the line (HPR h = atan2(-dx, dy) in
         degrees, checked against the shipped enemies), the segment and its distance.
-        A placed enemy joins the segment nearest it; this puts it right on the line."""
+        A placed enemy joins the segment nearest it; this puts it right on the line.
+        use3d: measured in 3D like the game does for triggers (ShPathSegment::XYZtoPosition:
+        every TrigXYZ of AI/Target/Weapon/Pfx/Plane blocks is moved onto the nearest lane
+        point and fires only when the player, on that segment, passes it)."""
         from . import aifile
         path = self._p.level_files(code, False)['ai']
         ai = aifile.parse(self._p.read(path))
@@ -1014,10 +1091,11 @@ class Api(MediaMixin):
                     continue
                 A, B = P[:-1], P[1:]
                 AB = B - A
-                L2 = np.maximum((AB[:, :2] ** 2).sum(1), 1e-9)
-                t = np.clip(((q[:2] - A[:, :2]) * AB[:, :2]).sum(1) / L2, 0, 1)
+                k = 3 if use3d else 2
+                L2 = np.maximum((AB[:, :k] ** 2).sum(1), 1e-9)
+                t = np.clip(((q[:k] - A[:, :k]) * AB[:, :k]).sum(1) / L2, 0, 1)
                 C = A + AB * t[:, None]
-                dist = np.hypot(C[:, 0] - q[0], C[:, 1] - q[1])
+                dist = np.sqrt(((C[:, :k] - q[:k]) ** 2).sum(1))
                 i = int(np.argmin(dist))
                 if best is None or dist[i] < best[0]:
                     best = (float(dist[i]), C[i], AB[i], sg['name'], ln['name'])
@@ -1432,7 +1510,8 @@ class Api(MediaMixin):
         imgs, alpha = {}, {}
         self._tex_images(ld, lts, [p['tex'] for m in out_models.values() for p in m['parts'] if p['tex']], imgs, alpha)
         return {'models': out_models, 'types': {f'{k}|{t}': v for (k, t), v in types.items()},
-                'instances': instances, 'textures': imgs, 'alpha': alpha, 'sky': '__sky__' in out_models}
+                'instances': instances, 'textures': imgs, 'alpha': alpha, 'sky': '__sky__' in out_models,
+                'sky_rot': self._draw_of(code)['sky_rot']}
 
     @safe
     def prop_transform(self, code, mp, moff, twin, matrix):

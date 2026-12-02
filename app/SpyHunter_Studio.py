@@ -5,7 +5,7 @@ Run:  python SpyHunter_Studio.py
 import os
 import sys
 
-VERSION = '1.14.1'
+VERSION = '1.15.1'
 
 
 def app_dir():

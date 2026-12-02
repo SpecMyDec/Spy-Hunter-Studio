@@ -590,6 +590,37 @@ def main():
         assert not api.objectives_set('KW1', _ob.default_rows('KW1'))['customized']
         assert api.objectives_set('KW1', [{'key': 'custom_destroy', 'order': k} for k in range(9)]).get('error')
         api.objectives_set('KW1', None)
+        # draw distance / sky turn per level: the patch builds, alone and with the debug mod
+        # (which then only toggles); nothing set = no change
+        from shstudio import leveldraw as _ld, debugmod as _dm
+        assert _ld.patch(_elf, _elf, {'PG1': {'dist': 1, 'sky_rot': 0}}) == _elf
+        _pd = _ld.patch(_elf, _elf, {'PG1': {'dist': 3, 'sky_rot': 180}, 'TEST': {'dist': 9}}, _dm.dd_on_address())
+        assert _pd != _elf and _dm.patch(_pd, external_dd=True) != _pd
+        assert _ld.normalize({'PG1': {'dist': 9, 'sky_rot': 370}}) == {'PG1': {'dist': 5.0, 'sky_rot': 10}}
+        assert api.level_draw_set('GE1', 2.5, 45)['draw'] == {'dist': 2.5, 'sky_rot': 45}
+        assert api.level_settings('GE1')['draw']['dist'] == 2.5
+        api.level_revert('GE1', False)
+        assert api.level_settings('GE1')['draw'] == {'dist': 1.0, 'sky_rot': 0}
+        # prefabs
+        _n0 = len(api.prefab_list()['prefabs'])
+        assert api.prefab_save('T pf', [{'type': 'object', 'kind': 'AI', 'fields': []}, {'type': 'prop', 'code': 'PG1', 'model': 'x', 'm': []}])['ok']
+        assert api.prefab_save('T pf', [{'type': 'object'}]).get('error')
+        assert len(api.prefab_delete('T pf')['prefabs']) == _n0
+        # ISO backups: the newest 5 kept, a restore swaps one back
+        import tempfile as _tf
+        _keep = api._p.settings['out_iso']
+        with _tf.TemporaryDirectory() as _td:
+            api._p.settings['out_iso'] = os.path.join(_td, 'out.iso')
+            for _k in range(7):
+                open(api._p.settings['out_iso'], 'w').write(str(_k))
+                os.utime(api._p.settings['out_iso'], (1e9 + _k * 100, 1e9 + _k * 100))
+                api._p.backup_output()
+            _b = api.iso_backups()['backups']
+            assert len(_b) == 5 and open(_b[0]['path']).read() == '6' and open(_b[-1]['path']).read() == '2'
+            open(api._p.settings['out_iso'], 'w').write('cur')
+            _r = api.iso_backup_restore(_b[2]['path'])
+            assert open(api._p.settings['out_iso']).read() == '4' and len(_r['backups']) == 5, _r
+            api._p.settings['out_iso'] = _keep
         for _of in ('PG1/OBJECTS.TXT', 'GE1/OBJECTS.TXT', 'EN2/OBJECTS2.TXT'):
             for _b in _ot.parse(api._p.read_text(_of, original=True)).blocks:
                 assert _ot.game_order(_b.kind, _b.fields) == _b.fields, (_of, _b.kind, _b.fields)
