@@ -3,20 +3,20 @@
 #   pip install -r requirements.txt "pywebview[qt]==6.2.1"
 #   scripts/build_appimage.sh
 # The program is frozen with PyInstaller and uses Qt WebEngine (bundled), so it does not
-# need the system's GTK/WebKit. Result: Spy-Hunter-Studio-<version>-x86_64.AppImage
+# need the system's GTK/WebKit. Result: Satcom-<version>-x86_64.AppImage
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
 PY="${PYTHON:-python3}"
 VER=$("$PY" -c "import re; print(re.search(r\"VERSION = '([^']+)'\", open('app/SpyHunter_Studio.py').read()).group(1))")
-echo "Spy Hunter Studio $VER"
+echo "Satcom $VER"
 
 # the MC3 audio codec
 cc -O2 -shared -fPIC app/native/shaudio.c -o app/native/libshaudio.so
 
 # freeze
 cd app
-"$PY" -m PyInstaller --noconfirm --clean --windowed --name "Spy Hunter Studio" \
+"$PY" -m PyInstaller --noconfirm --clean --windowed --name "Satcom" \
   --distpath "$ROOT/build/dist" --workpath "$ROOT/build/work" \
   --add-data "web:web" \
   --add-binary "native/libshaudio.so:native" \
@@ -33,14 +33,14 @@ cd "$ROOT"
 APPDIR="$ROOT/build/AppDir"
 rm -rf "$APPDIR"
 mkdir -p "$APPDIR/usr/lib"
-cp -r "build/dist/Spy Hunter Studio" "$APPDIR/usr/lib/spy-hunter-studio"
+cp -r "build/dist/Satcom" "$APPDIR/usr/lib/satcom"
 
 # Libraries that must come from the user's system, not from the build machine
 # (as the AppImage project's excludelist): the C++ runtime and the graphics, display and
 # font stacks. Bundled old copies break newer distros - e.g. Mesa's drivers on Arch /
 # CachyOS need a newer libstdc++ ("GLIBCXX_3.4.32 not found"), and then Qt gets no
 # OpenGL/EGL and the window never appears. Qt's own libraries (under PyQt6/) stay.
-INT="$APPDIR/usr/lib/spy-hunter-studio/_internal"
+INT="$APPDIR/usr/lib/satcom/_internal"
 for pat in 'libstdc++.so*' 'libgcc_s.so*' \
            'libGL.so*' 'libGLX*.so*' 'libGLdispatch.so*' 'libOpenGL.so*' 'libEGL*.so*' 'libGLES*.so*' \
            'libgbm.so*' 'libdrm*.so*' 'libwayland-*.so*' 'libvulkan.so*' \
@@ -56,15 +56,15 @@ done
 mkdir -p "$INT/native"
 cp app/native/libshaudio.so "$INT/native/"
 ls -l "$INT/native" 
-cp app/icon.png "$APPDIR/spy-hunter-studio.png"
+cp app/icon.png "$APPDIR/satcom.png"
 cp app/icon.png "$APPDIR/.DirIcon"
-cat > "$APPDIR/spy-hunter-studio.desktop" <<'EOF'
+cat > "$APPDIR/satcom.desktop" <<'EOF'
 [Desktop Entry]
 Type=Application
-Name=Spy Hunter Studio
+Name=Satcom
 Comment=Modding tool for Spy Hunter (PlayStation 2)
-Exec=spy-hunter-studio
-Icon=spy-hunter-studio
+Exec=satcom
+Icon=satcom
 Categories=Game;Utility;
 Terminal=false
 EOF
@@ -80,7 +80,7 @@ if [ -n "${SHS_SOFTWARE:-}" ]; then
   export QTWEBENGINE_CHROMIUM_FLAGS="${QTWEBENGINE_CHROMIUM_FLAGS:-} --disable-gpu"
   export QT_QUICK_BACKEND=software LIBGL_ALWAYS_SOFTWARE=1
 fi
-exec "$HERE/usr/lib/spy-hunter-studio/Spy Hunter Studio" "$@"
+exec "$HERE/usr/lib/satcom/Satcom" "$@"
 EOF
 chmod +x "$APPDIR/AppRun"
 
@@ -90,6 +90,6 @@ if [ ! -x "$TOOL" ]; then
   curl -fsSL -o "$TOOL" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
   chmod +x "$TOOL"
 fi
-OUT="Spy-Hunter-Studio-$VER-x86_64.AppImage"
+OUT="Satcom-$VER-x86_64.AppImage"
 ARCH=x86_64 "$TOOL" --appimage-extract-and-run "$APPDIR" "$OUT"
 echo "built $OUT"

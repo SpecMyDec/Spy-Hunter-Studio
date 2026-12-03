@@ -179,7 +179,7 @@ def translate_mesh(d, w, mesh_i, dx, dy, dz):
 def to_obj(d, w, mtl_name='level.mtl', tex_names=None):
     """Wavefront OBJ with one object per mesh ('mesh_<i>'), vertices in file order,
     so the same file can be imported back (positions only)."""
-    out = [f'# Spy Hunter Studio level export\nmtllib {mtl_name}\n']
+    out = [f'# Satcom level export\nmtllib {mtl_name}\n']
     vbase = 1
     for i, me in enumerate(w.meshes):
         v = mesh_vertices(d, me)

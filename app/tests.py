@@ -621,6 +621,34 @@ def main():
             _r = api.iso_backup_restore(_b[2]['path'])
             assert open(api._p.settings['out_iso']).read() == '4' and len(_r['backups']) == 5, _r
             api._p.settings['out_iso'] = _keep
+        # mod files: save, change, load back (machine settings stay; a backup is made)
+        from shstudio import modfile as _mf, water as _wt
+        with _tf.TemporaryDirectory() as _td:
+            from shstudio.project import Project as _Pr
+            _pp = _Pr(os.path.join(_td, 'ws'))
+            _pp.set('iso', api._p.settings['iso'])
+            os.makedirs(os.path.join(_pp.mods, 'PG1'))
+            open(os.path.join(_pp.mods, 'PG1', 'OBJECTS.TXT'), 'w').write('A')
+            _pp.set('objectives', {'PG1': [1]})
+            _f = os.path.join(_td, 'm.satmod')
+            assert _mf.save(_pp, _f, 'Test') == 1
+            open(os.path.join(_pp.mods, 'PG1', 'OBJECTS.TXT'), 'w').write('B')
+            open(os.path.join(_pp.mods, 'X.TXT'), 'w').write('x')
+            _pp.set('objectives', {})
+            _meta, _bk = _mf.load(_pp, _f)
+            assert _meta['name'] == 'Test' and _bk and os.path.isfile(_bk)
+            assert _pp.modded_files() == ['PG1/OBJECTS.TXT'] and open(os.path.join(_pp.mods, 'PG1', 'OBJECTS.TXT')).read() == 'A'
+            assert _pp.settings['objectives'] == {'PG1': [1]} and _pp.settings['iso'] == api._p.settings['iso']
+        # water: a grown grid keeps its cells where they were (origin moved back)
+        _wd = api._p.read('PAN2/PAN2.WTR', original=True)
+        _w0 = _wt.parse(_wd)[0]
+        _M = list(_w0['m'])
+        for _k in range(3):
+            _M[12 + _k] -= (3 * _M[_k] + 2 * _M[4 + _k]) * 16
+        _mk = np.zeros((_w0['H'] + 2, _w0['W'] + 3), np.uint8); _mk[2:, 3:] = _w0['mask']
+        _w1 = _wt.parse(_wt.set_body(_wd, 0, _w0['W'] + 3, _w0['H'] + 2, _M, _mk))
+        assert (_w1[0]['W'], _w1[0]['H']) == (_w0['W'] + 3, _w0['H'] + 2) and (_w1[0]['mask'][2:, 3:] == _w0['mask']).all()
+        assert [(w['W'], w['H']) for w in _w1[1:]] == [(w['W'], w['H']) for w in _wt.parse(_wd)[1:]]
         for _of in ('PG1/OBJECTS.TXT', 'GE1/OBJECTS.TXT', 'EN2/OBJECTS2.TXT'):
             for _b in _ot.parse(api._p.read_text(_of, original=True)).blocks:
                 assert _ot.game_order(_b.kind, _b.fields) == _b.fields, (_of, _b.kind, _b.fields)

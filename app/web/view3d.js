@@ -1,4 +1,4 @@
-/* Spy Hunter Studio - 3D level view/editor (three.js r160).
+/* Satcom - 3D level view/editor (three.js r160).
    Works in game coordinates directly (Z up). Shares the level state (LV, blocks,
    selection) with the 2D map in app.js.
 
@@ -25,7 +25,7 @@ const V = {
   highlight: null, gizmoTarget: new THREE.Object3D(), M0: null,
   keys: new Set(), clock: new THREE.Clock(), dirtyMarkers: true,
   mdl: null, templates: {}, texLoader: null, texCache: {},
-  waterData: null, waterDirty: new Set(), brush: 1,
+  waterData: null, waterDirty: new Set(), brush: 1, held: 0,
   placing: null,             // {kind:'shape'|'model', obj, args}
   lib: null, busy: false,
 };
@@ -118,6 +118,10 @@ function init() {
   r.domElement.addEventListener('wheel', lookWheel, { capture: true, passive: false });
   r.domElement.addEventListener('keyup', e => V.keys.delete(e.key.toLowerCase()));
   r.domElement.addEventListener('blur', () => V.keys.clear());
+  // mouse buttons held over the view: Shift+S then flies back fast instead of switching to scale
+  r.domElement.addEventListener('pointerdown', e => { V.held |= 1 << e.button; }, true);
+  window.addEventListener('pointerup', e => { V.held &= ~(1 << e.button); }, true);
+  window.addEventListener('blur', () => { V.held = 0; });
   V.inited = true;
   loop();
 }
@@ -154,7 +158,7 @@ function onKey(e) {
   if (k === 'enter' && V.placing) { mine(); commitPlacing(); return; }
   if (k === 'g' && !e.ctrlKey) { V.gizmo.setMode('translate'); return; }
   if (k === 'r' && !e.ctrlKey) { setRotate(); return; }
-  if (k === 's' && e.shiftKey) { V.gizmo.setMode('scale'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true; return; }
+  if (k === 's' && e.shiftKey && !V.held) { V.gizmo.setMode('scale'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true; return; }
   if (k === 'f') { frameSelection(); return; }
   if (k === 'l' && !e.ctrlKey) { setLook(!V.look); return; }
   if (['w', 'a', 's', 'd', 'q', 'e', 'shift'].includes(k)) V.keys.add(k);
@@ -285,11 +289,31 @@ async function loadLevel(force = false) {
     }
     V.key = key;
     V.dirtyMarkers = true;
-    if (!keepCam) frameAll();
+    if (!keepCam) { const c = camLoad(key); if (c) camApply(c); else frameAll(); }
     setStatus('');
     renderWorldTab();
   } finally { V.loading = false; }
 }
+
+/* the camera per level (story/2-player): kept when a level is reloaded (save, revert,
+   switching away and back) and in localStorage for the next start */
+V.cams = {};
+function camSave(key) {
+  if (!key || !V.camera) return;
+  const c = { p: V.camera.position.toArray(), t: V.controls.target.toArray() };
+  V.cams[key] = c;
+  try { localStorage.setItem('satcom.cam.' + key, JSON.stringify(c)); } catch (e) { /* no storage */ }
+}
+function camLoad(key) {
+  if (V.cams[key]) return V.cams[key];
+  try { return JSON.parse(localStorage.getItem('satcom.cam.' + key) || 'null'); } catch (e) { return null; }
+}
+function camApply(c) {
+  if (!c || !c.p || !c.t) return;
+  V.camera.position.fromArray(c.p); V.controls.target.fromArray(c.t);
+  V.camera.lookAt(V.controls.target); V.controls.update(); V.camera.updateMatrixWorld();
+}
+window.addEventListener('beforeunload', () => camSave(V.key));
 
 function buildWorld(d) {
   disposeGroup(V.world);
@@ -429,13 +453,20 @@ function paintWater(e) {
     const t = -o.z / d.z; if (t <= 0) return;
     const p = o.add(d.multiplyScalar(t));
     const i = Math.floor(p.x / cell), j = Math.floor(p.y / cell);
-    if (i < 0 || j < 0 || i >= w.W || j >= w.H) return;
-    const dist = t;
-    if (!best || dist < best.dist) best = { bi, i, j, dist };
+    // outside the grid: how far (in cells) - painting there grows the nearest area
+    const out = Math.max(0, -i, i - (w.W - 1)) + Math.max(0, -j, j - (w.H - 1));
+    const dist = t + out * 1e6;
+    if (!best || dist < best.dist) best = { bi, i, j, dist, out };
   });
   if (!best) return;
-  const w = V.waterData.bodies[best.bi];
   const val = e.altKey ? 0 : 1, r = (V.brush - 1) / 2;
+  if (best.out) {
+    if (!val || best.out > WATER_GROW_MAX) return;   // removing outside: nothing there
+    const g = growWater(best.bi, best.i - r, best.j - r, best.i + r, best.j + r);
+    if (!g) return;
+    best.i += g[0]; best.j += g[1];
+  }
+  const w = V.waterData.bodies[best.bi];
   let changed = false;
   for (let j = best.j - r; j <= best.j + r; j++) for (let i = best.i - r; i <= best.i + r; i++) {
     if (i < 0 || j < 0 || i >= w.W || j >= w.H) continue;
@@ -443,17 +474,36 @@ function paintWater(e) {
   }
   if (changed) { V.waterDirty.add(best.bi); buildWater(); renderWorldTab(); }
 }
+/* a water body's grid made bigger to hold cells (i0..i1, j0..j1 in its current grid):
+   new rows/columns on the low side move the matrix origin back along the local axes.
+   -> [di, dj] the shift of old cell indices, or null when it would get too big */
+const WATER_GROW_MAX = 64, WATER_SIDE_MAX = 400;
+function growWater(bi, i0, j0, i1, j1) {
+  const w = V.waterData.bodies[bi], cell = V.waterData.cell || 16;
+  const pad = 2;
+  const addL = i0 < 0 ? -i0 + pad : 0, addD = j0 < 0 ? -j0 + pad : 0;
+  const addR = i1 >= w.W ? i1 - w.W + 1 + pad : 0, addU = j1 >= w.H ? j1 - w.H + 1 + pad : 0;
+  const W = w.W + addL + addR, H = w.H + addD + addU;
+  if (W > WATER_SIDE_MAX || H > WATER_SIDE_MAX) { toast(`That water area would be over ${WATER_SIDE_MAX} cells wide`, true); return null; }
+  const m = new Uint8Array(W * H);
+  for (let j = 0; j < w.H; j++) m.set(w.maskArr.subarray(j * w.W, (j + 1) * w.W), (j + addD) * W + addL);
+  const M = w.m.slice();
+  // rows of the matrix: x axis (0..2), y axis (4..6), translation (12..14)
+  for (let k = 0; k < 3; k++) M[12 + k] -= (addL * M[k] + addD * M[4 + k]) * cell;
+  Object.assign(w, { W, H, m: M, maskArr: m, grown: true });
+  return [addL, addD];
+}
 function waterSnapshot() {
   // one undo step per stroke: every body's cells and which bodies were unsaved
   if (!V.waterData) return;
   V.waterUndo = V.waterUndo || [];
-  V.waterUndo.push({ masks: V.waterData.bodies.map(w => w.maskArr.slice()), dirty: new Set(V.waterDirty) });
+  V.waterUndo.push({ bodies: V.waterData.bodies.map(w => ({ W: w.W, H: w.H, m: w.m.slice(), grown: w.grown, maskArr: w.maskArr.slice() })), dirty: new Set(V.waterDirty) });
   if (V.waterUndo.length > 50) V.waterUndo.shift();
 }
 function undoWater() {
   const st = (V.waterUndo || []).pop();
   if (!st) return;
-  st.masks.forEach((m, bi) => { V.waterData.bodies[bi].maskArr = m; });
+  st.bodies.forEach((b, bi) => { Object.assign(V.waterData.bodies[bi], b); });
   V.waterDirty = st.dirty;
   buildWater(); renderWorldTab();
 }
@@ -461,7 +511,10 @@ async function saveWater() {
   for (const bi of V.waterDirty) {
     const w = V.waterData.bodies[bi];
     let s = ''; w.maskArr.forEach(c => s += String.fromCharCode(c));
-    await call('water_save', LV.data.code, bi, btoa(s));
+    const r = w.grown ? await call('water_save', LV.data.code, bi, btoa(s), w.W, w.H, w.m)
+      : await call('water_save', LV.data.code, bi, btoa(s));
+    if (r && r.error) return;
+    w.grown = false;
   }
   V.waterDirty.clear(); V.waterUndo = []; refreshState(); renderWorldTab(); toast('Water saved');
 }
@@ -1387,13 +1440,29 @@ function resizeShape() {
   P.obj.geometry.dispose(); P.obj.geometry = shapeGeometry(P.shape, ...P.size);
   P.obj.children[0].geometry.dispose(); P.obj.children[0].geometry = new THREE.EdgesGeometry(P.obj.geometry);
 }
+/* where a new library model goes: on what the middle of the view looks at, if that is
+   near; otherwise a little in front of the camera, set on the ground below */
+function inFrontOfCamera(size) {
+  V.camera.updateMatrixWorld();
+  const dir = new THREE.Vector3(); V.camera.getWorldDirection(dir);
+  const near = Math.max(15, Math.min(150, (size || 10) * 2.5));
+  ray.setFromCamera(new THREE.Vector2(0, 0), V.camera);
+  const hit = ray.intersectObject(V.world, true)[0];
+  if (hit && hit.distance < near * 3) return hit.point.clone();
+  const p = V.camera.position.clone().addScaledVector(dir, near);
+  const gz = groundZ(p.x, p.y, p.z + 20);
+  if (gz !== null && gz !== undefined && gz > p.z - near) p.z = gz;
+  return p;
+}
 async function startModel(item) {
+  // picking another model before Enter: it takes the first one's place
+  const prev = V.placing && V.placing.kind === 'model' ? V.placing.obj.position.clone() : null;
   cancelPlacing();
   setStatus('Loading ' + item.name + '…');
   try {
     const pk = await call('library_model', item.code, item.model);
     const t = makeTemplate(item.model, pk);
-    const c = viewCentreGround(); t.position.copy(c);
+    t.position.copy(prev || inFrontOfCamera(Math.max(...(item.size || [10]))));
     V.scene.add(t);
     V.placing = { kind: 'model', item, obj: t, collide: true, surface: 0, as: 'prop', box: false };
     V.gizmo.attach(t); V.gizmo.setMode('translate'); V.gizmo.showX = V.gizmo.showY = V.gizmo.showZ = true;
@@ -1626,7 +1695,7 @@ function renderWorldTab() {
   if (V.pickMode === 'water') {
     const n = V.waterData ? V.waterData.bodies.length : 0;
     box.append(section('Water',
-      el('p', { class: 'hint' }, n ? `${n} water area${n > 1 ? 's' : ''} (outlined). Click or drag to add water, Alt+drag to remove. Cells are 16 units.` : 'This level has no water file.'),
+      el('p', { class: 'hint' }, n ? `${n} water area${n > 1 ? 's' : ''} (outlined). Click or drag to add water, Alt+drag to remove. Cells are 16 units. Paint just outside an outline (up to ${WATER_GROW_MAX} cells away) and that area grows to take it; the new water is at that area's height.` : 'This level has no water file.'),
       el('div', { class: 'row gap' }, el('span', { class: 'small dim' }, 'Brush'),
         seg([[1, '1'], [3, '3'], [5, '5']], V.brush, v => { V.brush = v; renderWorldTab(); })),
       el('div', { class: 'row gap', style: 'margin-top:8px' },
@@ -1808,6 +1877,7 @@ async function renderLibrary() {
 
 /* ---------------------------------------------------------------- API for app.js */
 window.V3D = {
+  get _v() { return V; },      // for the UI tests
   async show(on) {
     V.visible = on;
     document.getElementById('view3d').hidden = !on;
@@ -1833,6 +1903,7 @@ window.V3D = {
     buildSky();
   },
   levelChanged() {
+    camSave(V.key);
     V.key = null; V.selField = -1; V.mdl = null; cancelPlacing(); clearSurfaceSel();
     if (V.visible) loadLevel(); else { V.data = null; renderWorldTab(); }
   },

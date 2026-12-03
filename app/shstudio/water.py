@@ -26,6 +26,21 @@ def parse(d):
     return out
 
 
+def set_body(d, index, W, H, m, mask):
+    """A water body with a new grid size and matrix (grown to take water painted outside
+    its old area): header W, H, colour, matrix and the mask are rewritten in place (the
+    vk stream has no size fields around a vkWaterGeom, see levelscale.scale_water)."""
+    ws = parse(d)
+    w = ws[index]
+    W, H = int(W), int(H)
+    mask = (np.asarray(mask, np.uint8).reshape(H, W) > 0).astype(np.uint8)
+    hdr = w['mask_off'] - 64 - 24
+    new = struct.pack('<II', W, H) + struct.pack('<4f', *w['color']) + struct.pack('<16f', *[float(v) for v in m]) + mask.tobytes()
+    b = bytearray(d)
+    b[hdr:w['mask_off'] + w['W'] * w['H']] = new
+    return bytes(b)
+
+
 def set_mask(d, index, mask):
     ws = parse(d)
     w = ws[index]

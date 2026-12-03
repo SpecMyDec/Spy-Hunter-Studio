@@ -1,11 +1,12 @@
-"""Spy Hunter Studio - modding tool for Spy Hunter (PS2, USA).
+"""Satcom (formerly Spy Hunter Studio) - modding tool for Spy Hunter (PS2, USA).
 
 Run:  python SpyHunter_Studio.py
 """
 import os
 import sys
 
-VERSION = '1.15.1'
+APP_NAME = 'Satcom'
+VERSION = '1.17.0'
 
 
 def app_dir():
@@ -23,7 +24,8 @@ def workspace_dir():
     AppImage, which is mounted read-only: there it is the user's data folder."""
     if os.environ.get('APPIMAGE'):
         base = os.environ.get('XDG_DATA_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'share')
-        return os.path.join(base, 'Spy Hunter Studio', 'workspace')
+        old = os.path.join(base, 'Spy Hunter Studio', 'workspace')   # the app's name before 1.16
+        return old if os.path.isdir(old) else os.path.join(base, APP_NAME, 'workspace')
     return os.path.join(app_dir(), 'workspace')
 
 
@@ -59,6 +61,21 @@ def _smoke_test(win):
     win.destroy()
 
 
+def _theme_bg(ws):
+    """The window colour before the page paints: the saved theme's background."""
+    import json
+    import re
+    try:
+        with open(os.path.join(ws, 'settings.json'), encoding='utf-8') as f:
+            t = json.load(f).get('theme') or {}
+        bg = (t.get('c') or {}).get('bg') or {'spyhunter': '#030c1a', 'satcom': '#06120e'}.get(t.get('base'), '')
+        if re.fullmatch(r'#[0-9a-fA-F]{6}', bg or ''):
+            return bg
+    except (OSError, ValueError, AttributeError):
+        pass
+    return '#1e2124'
+
+
 def main():
     import webview
     sys.path.insert(0, res_dir())
@@ -83,9 +100,9 @@ def main():
     size = os.environ.get('SHS_WINDOW_SIZE')
     if size:
         w, h = (int(v) for v in size.split(','))
-    win = webview.create_window(f'Spy Hunter Studio {VERSION}', os.path.join(res_dir(), 'web', 'index.html'),
+    win = webview.create_window(f'{APP_NAME} {VERSION}', os.path.join(res_dir(), 'web', 'index.html'),
                                 js_api=api, width=w, height=h, min_size=(1000, 640), x=x, y=y,
-                                background_color='#1e2124')
+                                background_color=_theme_bg(ws))
     api._set_window(win)
     kw = {}
     if getattr(sys, 'frozen', False) and sys.platform.startswith('linux'):

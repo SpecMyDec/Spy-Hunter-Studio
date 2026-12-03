@@ -22,4 +22,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "${{ inputs.tag }}" -R "${{ github.repository }}" -p "*.AppImage"
       - name: Start it
-        run: bash scripts/smoke_appimage.sh Spy-Hunter-Studio-*-x86_64.AppImage
+        run: bash scripts/smoke_appimage.sh Satcom-*-x86_64.AppImage

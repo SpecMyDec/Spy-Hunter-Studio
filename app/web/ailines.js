@@ -1,4 +1,4 @@
-/* Spy Hunter Studio - AI driving lines editor (3D view, Click picks: AI lines).
+/* Satcom - AI driving lines editor (3D view, Click picks: AI lines).
 
    The level's .AI road graph: segments (ShTrackNodeN) in a chain, each with one or more
    lanes (the lines the AI drives along) and road edges; links say which segment follows

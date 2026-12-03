@@ -1,5 +1,5 @@
 'use strict';
-/* Spy Hunter Studio front end. Talks to Python through window.pywebview.api. */
+/* Satcom (Spy Hunter modding tool) front end. Talks to Python through window.pywebview.api. */
 
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -33,6 +33,8 @@ function toast(msg, err = false) {
 let STATE = null;
 function applyState(s) {
   STATE = s;
+  // the theme kept in the workspace wins over this browser's copy (a new machine, a reset WebView)
+  if (s.settings.theme && JSON.stringify(themeFull(s.settings.theme)) !== JSON.stringify(themeFull(THEME))) applyTheme(s.settings.theme, false);
   $('#setIso').value = s.settings.iso || '';
   if (s.engine && $('#engineInfo')) $('#engineInfo').textContent = 'Running on ' + s.engine;
   $('#setPcsx2').value = s.settings.pcsx2 || '';
@@ -209,6 +211,7 @@ async function initLevels() {
   $('#lvRevert').addEventListener('click', async () => {
     if (!confirm('Put this level back to the original game? Every saved change to it is thrown away, story and 2-player: objects, traffic, effects, geometry, props, water, the AI driving lines and a resize.')) return;
     lvSetDirty(false);
+    uiSound('FE_Denied');
     const d = await call('level_revert', LV.data.code, LV.data.mp);
     setLevel(d, false); refreshState();
     toast(d.reverted && d.reverted.length ? `Level back to the original (${d.reverted.length} file${d.reverted.length > 1 ? 's' : ''} reverted)` : 'Level was already the original');
@@ -1061,8 +1064,43 @@ function nearestTrackZ(x, y) {
   return z;
 }
 
+/* mod files (.satmod): load one, and the automatic backups made before each load */
+async function loadModFile(path, what) {
+  if (LV.dirty && !confirm('This level has unsaved changes; loading a mod throws them away. Go on?')) return;
+  if (!confirm(`Load ${what}?
+
+It replaces every modded file and the mod settings. The current mod is saved to "Mod backups" first.`)) return;
+  const r = await call('mod_load', path);
+  lvSetDirty(false);
+  applyState(r);
+  if (r.loaded && r.loaded.name) $('#modName').value = r.loaded.name;
+  LV.data && loadLevel(); DMG.data && loadDamage(); TGT.data && loadTargets(); TEX.path && loadTexArchive(TEX.path);
+  uiSound('FE_Confirm3');
+  toast(`Loaded ${r.loaded.name || 'the mod'} (${r.loaded.files} files)`);
+  renderModBackups();
+}
+async function renderModBackups() {
+  const box = $('#modBackups'); if (!box) return;
+  const r = await API.mod_backups(); box.innerHTML = '';
+  if (!r || r.error || !r.backups.length) return;
+  box.append(el('div', { class: 'dim' }, 'Mod backups (made before each load, newest 5):'));
+  for (const b of r.backups)
+    box.append(el('div', { class: 'row gap', style: 'margin:2px 0' },
+      el('span', { style: 'flex:1' }, b.name, el('span', { class: 'dim' }, `  ${(b.size / 1048576).toFixed(1)} MB`)),
+      el('button', { onclick: () => loadModFile(b.path, `the backup "${b.name}"`) }, 'Load')));
+}
+/* the game's own menu sounds for the app's clicks (from AUDIO.MPK) */
+const UI_SOUNDS = {};
+async function uiSound(name) {
+  try {
+    if (!(name in UI_SOUNDS)) { const r = await API.ui_sound_url(name); UI_SOUNDS[name] = r && r.url ? r.url : null; }
+    if (UI_SOUNDS[name]) { const a = new Audio(UI_SOUNDS[name]); a.volume = 0.8; await a.play(); }
+  } catch (e) { /* no ISO yet, or audio blocked: silent */ }
+}
 async function saveLevel() {
   const r = await call('level_save', LV.data.code, LV.data.mp, LV.blocks, LV.npc, LV.pfx);
+  if (!r || r.error) return;
+  uiSound('FE_Confirm3');
   lvSetDirty(false);
   refreshState();
   let msg = r.changed.length ? 'Saved: ' + r.changed.join(', ') : 'Saved (matches the original, so nothing is modded)';
@@ -1084,7 +1122,7 @@ function renderNpc() {
   const box = $('#npcTable'); box.innerHTML = '';
   if (!LV.npc) {
     box.append(el('p', { class: 'dim' }, 'This level ships without a traffic list (the game normally never loads one for the Proving Grounds).'),
-      el('p', { class: 'hint' }, 'Put traffic here on the Objects tab (Add \u2192 Traffic). When you save, the Studio creates the list for you and patches the game so it reads it; without one, placed vehicles never appear.'),
+      el('p', { class: 'hint' }, 'Put traffic here on the Objects tab (Add \u2192 Traffic). When you save, Satcom creates the list for you and patches the game so it reads it; without one, placed vehicles never appear.'),
       el('button', { onclick: () => { document.querySelector('#sideTabs [data-tab="objs"]').click(); $('#addKind').value = 'Traffic'; } }, 'Add traffic as an object\u2026'));
     $('#npcAdd').disabled = true;
     return;
@@ -1235,13 +1273,13 @@ function drawMap() {
   ctx.clearRect(0, 0, W, H);
   // grid
   const step = niceStep(120 / LV.view.scale);
-  ctx.strokeStyle = '#1f2427'; ctx.lineWidth = 1; ctx.beginPath();
+  ctx.strokeStyle = themeColor('map-grid', '#1f2427'); ctx.lineWidth = 1; ctx.beginPath();
   const [wx0, wy1] = toWorld(0, 0), [wx1, wy0] = toWorld(W, H);
   for (let x = Math.floor(wx0 / step) * step; x < wx1; x += step) { const [sx] = toScreen(x, 0); ctx.moveTo(sx, 0); ctx.lineTo(sx, H); }
   for (let y = Math.floor(wy0 / step) * step; y < wy1; y += step) { const [, sy] = toScreen(0, y); ctx.moveTo(0, sy); ctx.lineTo(W, sy); }
   ctx.stroke();
   // track
-  ctx.strokeStyle = '#4a5a8a'; ctx.lineWidth = Math.max(1.5, Math.min(10, 12 * LV.view.scale)); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = themeColor('map-road', '#4a5a8a'); ctx.lineWidth = Math.max(1.5, Math.min(10, 12 * LV.view.scale)); ctx.lineCap = 'round'; ctx.lineJoin = 'round';
   for (const s of LV.data.splines) {
     ctx.beginPath();
     s.forEach((p, i) => { const [x, y] = toScreen(p[0], p[1]); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
@@ -1255,7 +1293,7 @@ function drawMap() {
     for (const a of LV.extras.ai) poly(a.points);
   }
   if (xs && xs.type === 'ai') {
-    ctx.lineWidth = 4; ctx.strokeStyle = '#ffe14a';
+    ctx.lineWidth = 4; ctx.strokeStyle = themeColor('sel', '#ffe14a');
     for (const k of LV.xmulti) { const a = extraOf({ type: 'ai', key: k }); if (a) poly(a.points); }
   }
   if (!LV.hidden.has('Props')) {
@@ -1263,7 +1301,7 @@ function drawMap() {
     for (const pr of LV.extras.props) { const [x, y] = toScreen(pr.xyz[0], pr.xyz[1]); ctx.fillRect(x - 1.5, y - 1.5, 3, 3); }
   }
   if (xs && xs.type === 'prop') {
-    ctx.strokeStyle = '#ffe14a'; ctx.lineWidth = 2;
+    ctx.strokeStyle = themeColor('sel', '#ffe14a'); ctx.lineWidth = 2;
     for (const k of LV.xmulti) {
       const pr = extraOf({ type: 'prop', key: k });
       if (pr) { const [x, y] = toScreen(pr.xyz[0], pr.xyz[1]); ctx.beginPath(); ctx.arc(x, y, 7, 0, Math.PI * 2); ctx.stroke(); }
@@ -1301,7 +1339,7 @@ function drawMap() {
         }
       } else if (/Trig/.test(q.key)) {
         if (!isSel && !(b.kind !== 'AI')) { if (LV.view.scale < 0.6) continue; }
-        const s = isSel ? 5 : 3.5; ctx.fillStyle = isSel ? col : '#15181a'; ctx.strokeStyle = col;
+        const s = isSel ? 5 : 3.5; ctx.fillStyle = isSel ? col : themeColor('mapbg', '#15181a'); ctx.strokeStyle = col;
         ctx.lineWidth = 1.5; ctx.fillRect(x - s, y - s, 2 * s, 2 * s); ctx.strokeRect(x - s, y - s, 2 * s, 2 * s);
       } else {
         ctx.beginPath(); ctx.arc(x, y, isSel ? 5 : 3.5, 0, 7); ctx.fill(); ctx.stroke();
@@ -1529,6 +1567,16 @@ async function boot() {
     applyState(await call('revert_all')); LV.data && loadLevel(); DMG.data && loadDamage(); TGT.data && loadTargets(); TEX.path && loadTexArchive(TEX.path);
   });
   $('#btnOpenWs').addEventListener('click', () => call('open_folder', 'workspace'));
+  $('#btnModSave').addEventListener('click', async () => {
+    const r = await call('mod_save', $('#modName').value.trim());
+    if (r && r.path) { uiSound('FE_Confirm3'); toast(`Mod saved: ${r.files} files, ${(r.size / 1048576).toFixed(1)} MB → ${r.path}`); }
+  });
+  $('#btnModLoad').addEventListener('click', async () => {
+    const p = await call('mod_pick');
+    if (!p || !p.path) return;
+    loadModFile(p.path, `${p.name || 'this mod'}${p.saved ? ' (saved ' + p.saved + ')' : ''}, ${p.files.length} files`);
+  });
+  renderModBackups();
   $('#btnOpenOut').addEventListener('click', () => call('open_folder', 'out'));
   $$('#btnBuild,#btnBuild2').forEach(b => b.addEventListener('click', build));
   $('#btnPlay').addEventListener('click', () => play('modded'));
@@ -1547,6 +1595,8 @@ async function boot() {
     await loadTargets();
   };
   pageInit.textures = initTextures;
+  pageInit.theme = renderThemePage;
+  window.addEventListener('themechange', () => { if (LV.data) drawMap(); });
   window.addEventListener('beforeunload', e => { if (LV.dirty) { e.preventDefault(); e.returnValue = ''; } });
   await refreshState();
   const v = await API.version(); $('#ver').textContent = 'v' + v;
@@ -1582,7 +1632,7 @@ if (!tryBoot()) {
     if (Date.now() - t0 > 15000) {
       clearInterval(poll);
       const t = document.getElementById('toast');
-      if (t) { t.textContent = 'The Studio could not connect to its Python back end, so the buttons cannot work. Start it from a terminal to see the error (Linux: a pywebview GUI backend, GTK or Qt, must be installed).'; t.className = 'show err'; }
+      if (t) { t.textContent = 'Satcom could not connect to its Python back end, so the buttons cannot work. Start it from a terminal to see the error (Linux: a pywebview GUI backend, GTK or Qt, must be installed).'; t.className = 'show err'; }
     }
   }, 100);
 }

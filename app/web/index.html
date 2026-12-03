@@ -2,9 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Spy Hunter Studio</title>
+<title>Satcom</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="stylesheet" href="style.css">
+<script src="theme.js"></script>
 </head>
 <body>
 <script>
@@ -13,13 +14,13 @@
 (function () {
   try { new Function('async function f(){ let a = () => 1; await a(); }'); } catch (e) {
     document.write('<div style="position:fixed;z-index:99999;left:0;right:0;top:0;padding:14px 18px;background:#7a2020;color:#fff;font:14px sans-serif">'
-      + 'This web engine is too old for Spy Hunter Studio, so its buttons cannot work. '
-      + 'Under Wine/Proton install the Microsoft Edge WebView2 Runtime, or on Linux run the Studio from source (see the README on GitHub).</div>');
+      + 'This web engine is too old for Satcom, so its buttons cannot work. '
+      + 'Under Wine/Proton install the Microsoft Edge WebView2 Runtime, or on Linux run Satcom from source (see the README on GitHub).</div>');
   }
 })();
 </script>
 <header id="top">
-  <div class="brand"><span class="logo">◆</span> Spy Hunter Studio <span class="ver" id="ver"></span></div>
+  <div class="brand"><img class="logo" src="satcom.png" alt=""> <span class="bname">Satcom</span> <span class="ver" id="ver"></span></div>
   <div class="topstatus" id="topstatus"></div>
   <div class="topactions">
     <button id="btnBuild" class="primary" title="Write the modded ISO with every modded file">Build ISO</button>
@@ -41,6 +42,8 @@
   <a data-page="movies">Movies</a>
   <a data-page="audio">Audio</a>
   <a data-page="models">Models &amp; Animations</a>
+  <div class="navlabel">Look</div>
+  <a data-page="theme">Theme</a>
 </nav>
 <main>
   <!-- ======================================================== HOME -->
@@ -61,6 +64,19 @@
       <div id="modList" class="modlist"></div>
       <div class="row gap"><button id="btnRevertAll" class="danger">Revert everything</button><button id="btnOpenWs">Open workspace folder</button></div>
     </div>
+    <div class="card">
+      <h2>Mod file</h2>
+      <p class="dim">Save the whole mod (every modded file and its settings: objectives, vehicles, draw distance, 15th mission, prefabs...) as one <b>.satmod</b> file to keep, share or switch between mods. Loading one replaces the current mod; the current mod is saved to "Mod backups" in the workspace first, so you can go back.</p>
+      <div class="row gap"><input id="modName" placeholder="Mod name" style="width:240px"><button id="btnModSave" class="primary">Save mod…</button><button id="btnModLoad">Load mod…</button></div>
+      <div id="modBackups" class="small" style="margin-top:8px"></div>
+    </div>
+  </section>
+
+  <!-- ======================================================== THEME -->
+  <section id="page-theme" class="page">
+    <h1>Theme</h1>
+    <p class="lead">The colours of the whole app: text, panels, buttons, the level map and the viewers. Spy Hunter is styled after the game's own menus.</p>
+    <div id="themeBody"></div>
   </section>
 
   <!-- ======================================================== BUILD -->

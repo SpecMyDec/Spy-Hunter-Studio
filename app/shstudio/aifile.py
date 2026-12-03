@@ -346,7 +346,7 @@ def to_obj(ai):
     """Every lane as an OBJ object of one polyline, named after its segment (a second
     lane: <segment>.lane2). Y up like the Studio's level export (v x z -y), so the lines
     sit on the road when both are imported into Blender."""
-    out = ['# Spy Hunter Studio AI driving lines: one object per road segment, drawn in the\n'
+    out = ['# Satcom AI driving lines: one object per road segment, drawn in the\n'
            '# direction the AI drives. Edit them as curves or edges, keep the names, export OBJ\n'
            '# (Y up) and import back. New objects become new segments.\n']
     base = 1

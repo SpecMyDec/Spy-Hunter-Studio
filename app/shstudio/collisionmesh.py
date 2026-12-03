@@ -53,7 +53,7 @@ def export(level_pck):
                         tri = tri[[1, 0, 2]]
                     by_surf.setdefault(surf, []).append(tri)
                 k += n
-    out = ['# collision mesh exported by Spy Hunter Studio (Y up)\n', 'mtllib collision.mtl\n', 'o collision\n']
+    out = ['# collision mesh exported by Satcom (Y up)\n', 'mtllib collision.mtl\n', 'o collision\n']
     mtl = []
     vi = 1
     counts = {}

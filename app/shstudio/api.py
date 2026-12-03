@@ -84,6 +84,60 @@ class Api(MediaMixin):
         return self.state()
 
     @safe
+    def theme_set(self, theme):
+        """The app's colours (web/theme.js), kept with the workspace settings."""
+        if not isinstance(theme, dict):
+            return {'error': 'not a theme'}
+        self._p.set('theme', theme)
+        return True
+
+    @safe
+    def theme_save(self, name, theme):
+        """Keep a theme under a name (listed with the presets on the Theme page)."""
+        name = (name or '').strip()[:40]
+        if not name or not isinstance(theme, dict):
+            return {'error': 'Give the theme a name'}
+        saved = dict(self._p.settings.get('themes_saved') or {})
+        saved[name] = dict(theme, name=name)
+        self._p.set('themes_saved', saved)
+        return {'saved': saved}
+
+    @safe
+    def theme_delete(self, name):
+        saved = dict(self._p.settings.get('themes_saved') or {})
+        saved.pop(name, None)
+        self._p.set('themes_saved', saved)
+        return {'saved': saved}
+
+    @safe
+    def theme_export(self, theme):
+        """A theme as a .satheme file (JSON) to keep or give to someone."""
+        import json
+        import webview
+        nm = re.sub(r'[\\/:*?"<>|]+', '_', str(theme.get('name') or 'My theme')).strip() or 'theme'
+        r = self._file_dialog(webview.FileDialog.SAVE, save_filename=nm + '.satheme', file_types=('Satcom theme (*.satheme)',))
+        if not r:
+            return {'cancelled': True}
+        path = r[0] if r[0].lower().endswith('.satheme') else r[0] + '.satheme'
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(theme, f, indent=1)
+        return {'path': path}
+
+    @safe
+    def theme_import(self):
+        import json
+        import webview
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Satcom theme (*.satheme)', 'JSON (*.json)'))
+        if not r:
+            return {'cancelled': True}
+        with open(r[0], encoding='utf-8') as f:
+            t = json.load(f)
+        if not isinstance(t, dict) or not isinstance(t.get('c', {}), dict):
+            return {'error': 'That file is not a theme'}
+        t.setdefault('name', os.path.splitext(os.path.basename(r[0]))[0])
+        return {'theme': t}
+
+    @safe
     def set_debug_mod(self, on):
         """The d-pad debug mod (debugmod.py) in the next built disc, or not."""
         self._p.set('debug_mod', bool(on))
@@ -116,6 +170,73 @@ class Api(MediaMixin):
             self._p.revert(f)
         self._arc.clear()
         return self.state()
+
+    # ------------------------------------------------------------ mod files (.satmod)
+    def _appver(self):
+        try:
+            return self.version()
+        except Exception:      # noqa: BLE001
+            return ''
+
+    def _forget_caches(self):
+        """After the modded files were swapped wholesale (a mod file loaded)."""
+        self._arc.clear()
+        self._types_cache = None
+        for k in ('_edits', '_cat', '_wav_cache'):
+            if hasattr(self, k):
+                setattr(self, k, {})
+
+    @safe
+    def mod_save(self, name=''):
+        """Save the whole mod (every modded file + the mod's settings) as one .satmod file."""
+        import webview
+        from . import modfile
+        if not self._p.modded_files():
+            return {'error': 'Nothing is modded yet, so there is no mod to save.'}
+        safe_name = re.sub(r'[\\/:*?"<>|]+', '_', (name or 'My Spy Hunter mod').strip()) or 'mod'
+        r = self._file_dialog(webview.FileDialog.SAVE, save_filename=safe_name + modfile.EXT,
+                              file_types=('Satcom mod (*.satmod)',))
+        if not r:
+            return {'cancelled': True}
+        path = r[0] if r[0].lower().endswith(modfile.EXT) else r[0] + modfile.EXT
+        n = modfile.save(self._p, path, name or os.path.splitext(os.path.basename(path))[0], self._appver())
+        return {'path': path, 'files': n, 'size': os.path.getsize(path)}
+
+    @safe
+    def mod_pick(self):
+        """Choose a .satmod to load: its name, date and files, for the confirm question."""
+        import webview
+        from . import modfile
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Satcom mod (*.satmod)',))
+        if not r:
+            return {'cancelled': True}
+        m = modfile.info(r[0])
+        return {'path': r[0], 'name': m.get('name'), 'saved': m.get('saved'), 'app_version': m.get('app_version'),
+                'files': m.get('files', [])}
+
+    @safe
+    def mod_load(self, path):
+        """Replace the current mod with a .satmod (the current one goes to 'Mod backups')."""
+        from . import modfile
+        if self._job.get('running'):
+            return {'error': 'A build is running'}
+        meta, bak = modfile.load(self._p, path, self._appver())
+        self._forget_caches()
+        st = self.state()
+        st['loaded'] = {'name': meta.get('name'), 'files': len(meta.get('files', [])), 'backup': bak}
+        return st
+
+    @safe
+    def mod_backups(self):
+        from . import modfile
+        d = modfile.backups_dir(self._p)
+        out = []
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                if n.endswith(modfile.EXT):
+                    f = os.path.join(d, n)
+                    out.append({'path': f, 'name': n[:-len(modfile.EXT)], 'time': os.path.getmtime(f), 'size': os.path.getsize(f)})
+        return {'backups': sorted(out, key=lambda x: -x['time']), 'dir': d}
 
     # ------------------------------------------------------------ levels
     def _all_types(self):
@@ -1564,12 +1685,18 @@ class Api(MediaMixin):
                 'modded': self._p.is_modded(f'{code}/{wtr}')}
 
     @safe
-    def water_save(self, code, index, mask_b64):
+    def water_save(self, code, index, mask_b64, W=None, H=None, m=None):
+        """One water body's cells; with W/H/m the body's grid was grown (water.set_body)."""
         res = self.level_water(code)
         path = res['path']
         d = self._p.read(path)
         mask = np.frombuffer(base64.b64decode(mask_b64), np.uint8)
-        self._p.write(path, water.set_mask(d, int(index), mask))
+        if W is not None:
+            if int(W) * int(H) != len(mask) or len(m) != 16:
+                return {'error': 'water grid size does not match its cells'}
+            self._p.write(path, water.set_body(d, int(index), W, H, m, mask))
+        else:
+            self._p.write(path, water.set_mask(d, int(index), mask))
         return {'ok': True, 'modded': self._p.modded_files()}
 
     # ------------------------------------------------------------ library

@@ -18,7 +18,8 @@ function initViewer() {
   host.append(r.domElement);
   M.renderer = r;
   M.scene = new THREE.Scene();
-  M.scene.background = new THREE.Color(0x24282d);
+  M.scene.background = new THREE.Color(window.themeColor ? themeColor('viewer-bg', '#24282d') : 0x24282d);
+  window.addEventListener('themechange', () => { M.scene.background = new THREE.Color(themeColor('viewer-bg', '#24282d')); });
   M.camera = new THREE.PerspectiveCamera(45, 1, 0.05, 5000);
   M.camera.up.set(0, 0, 1);
   M.controls = new OrbitControls(M.camera, r.domElement);

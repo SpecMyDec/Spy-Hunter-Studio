@@ -156,6 +156,20 @@ class MediaMixin:
             self._asrv = _AudioServer(self._wav_for)
         return self._asrv
 
+    def ui_sound_url(self, name):
+        """A game sound by name (e.g. 'FE_Confirm3') as a WAV URL for the app's own clicks;
+        a replaced sound plays the replacement."""
+        try:
+            _d, ents = self._mpk()
+        except Exception as e:      # noqa: BLE001
+            return {'error': str(e)}
+        want = name.lower()
+        for e in ents:
+            stem = e.name.lstrip('.#').rsplit('/', 1)[-1].rsplit('.', 1)[0].lower()
+            if stem == want:
+                return {'url': f'http://127.0.0.1:{self._audio_server().port}/sound/{e.index}.wav?src=mod'}
+        return {'error': f'no sound {name}'}
+
     def audio_list(self):
         try:
             d, ents = self._mpk()
@@ -642,7 +656,7 @@ class MediaMixin:
         from . import pss
         f = pss.find_ffmpeg(self._p.settings.get('ffmpeg'))
         if not f:
-            raise ValueError('ffmpeg was not found (it comes with the Studio; or install it and set it in Settings)')
+            raise ValueError('ffmpeg was not found (it comes with Satcom; or install it and set it in Settings)')
         return f
 
     def movies_list(self):

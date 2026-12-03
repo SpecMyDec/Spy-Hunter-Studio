@@ -1,16 +1,20 @@
-# Spy Hunter Studio
+# Satcom
+
+<img src="app/icon.png" width="96" align="right" alt="">
+
+Formerly **Spy Hunter Studio** (renamed in 1.16).
 
 A modding tool for **Spy Hunter** (PlayStation 2, USA, SLUS-20056). Open your own copy of the game's ISO, edit levels, models, textures, sounds, text and game values, and build a modded ISO to play in PCSX2 or on hardware.
 
-The Studio only reads your original ISO. Your edits are kept as separate modded files and written into a new ISO when you build.
+Satcom only reads your original ISO. Your edits are kept as separate modded files and written into a new ISO when you build.
 
 ## Download
 
 From [Releases](../../releases):
 
-- **Windows**: `Spy-Hunter-Studio-<version>.zip`. Unzip it anywhere and run `Spy Hunter Studio.exe` (Windows 10/11, 64-bit).
-- **Linux**: `Spy-Hunter-Studio-<version>-x86_64.AppImage`. Make it executable (`chmod +x Spy-Hunter-Studio-*.AppImage`, or tick *Allow executing* in its file properties) and run it; nothing else to install. Your mods are kept in `~/.local/share/Spy Hunter Studio/workspace`.
-  If the window does not appear, start it from a terminal to see why; `SHS_SOFTWARE=1 ./Spy-Hunter-Studio-*.AppImage` draws without the GPU, for graphics drivers that will not load.
+- **Windows**: `Satcom-<version>.zip`. Unzip it anywhere and run `Satcom.exe` (Windows 10/11, 64-bit).
+- **Linux**: `Satcom-<version>-x86_64.AppImage`. Make it executable (`chmod +x Satcom-*.AppImage`, or tick *Allow executing* in its file properties) and run it; nothing else to install. Your mods are kept in `~/.local/share/Spy Hunter Studio/workspace`.
+  If the window does not appear, start it from a terminal to see why; `SHS_SOFTWARE=1 ./Satcom-*.AppImage` draws without the GPU, for graphics drivers that will not load.
 - macOS: run it from source (see below).
 
 On first start, point it at your Spy Hunter (USA) ISO on the Home page. No game files are included.
@@ -20,7 +24,7 @@ On first start, point it at your Spy Hunter (USA) ISO on the Home page. No game 
 | Page | What you can edit |
 |---|---|
 | **Levels: Map** | Top-down map of every mission. Drag enemies, traffic, targets, weapons and mines, waypoint gates, effects and their trigger points; edit any field; add, duplicate and delete objects; multi-select (Ctrl/Shift). Story and 2-player versions, the traffic list and the effect budgets. Every vehicle type in the game can be used in every level, as traffic or as an enemy: when you save, a vehicle the level doesn't ship is copied in (with every model it needs) and added to the level's traffic list, which is what lets it spawn. The Proving Grounds, which ship without a traffic list, get one. (16 vehicle types in the program's table were cut before release and have no model on the disc, so they can't be used.) |
-| **Levels: 3D** | The real level with textures, sky, water, props and vehicle/target models. Click picks: Objects, Surfaces (move/rotate/scale/delete/duplicate/copy-paste geometry between levels, change texture and collision type), Props, Water (paint water cells), or All. Collision view, collision shapes, OBJ export/import for Blender. **Collision mesh** export/import as OBJ (one material per surface type): edit it in Blender and bring it back; the Studio asks before overwriting the level's collision and only adds what changed. Look around (L) turns the camera on the spot. Shift+click adds to the selection, Shift+drag box-selects objects and props (moved and turned together), Ctrl+click copies the one selected object or prop to the cursor, Ctrl while rotating snaps to 22.5°; objects rotate on all three axes. **Prefabs**: select several things, Shift+P, name it, and stamp copies into any level from Click picks: Prefabs. Trigger points show which AI line they land on (the game moves each trigger onto the nearest AI line and fires it when you drive along that line past it), with a warning and Snap triggers to AI line when one is far off. |
+| **Levels: 3D** | The real level with textures, sky, water, props and vehicle/target models. Click picks: Objects, Surfaces (move/rotate/scale/delete/duplicate/copy-paste geometry between levels, change texture and collision type), Props, Water (paint water cells; painting just outside an area grows it), or All. Collision view, collision shapes, OBJ export/import for Blender. **Collision mesh** export/import as OBJ (one material per surface type): edit it in Blender and bring it back; Satcom asks before overwriting the level's collision and only adds what changed. Look around (L) turns the camera on the spot. Shift+click adds to the selection, Shift+drag box-selects objects and props (moved and turned together), Ctrl+click copies the one selected object or prop to the cursor, Ctrl while rotating snaps to 22.5°; objects rotate on all three axes. **Prefabs**: select several things, Shift+P, name it, and stamp copies into any level from Click picks: Prefabs. Trigger points show which AI line they land on (the game moves each trigger onto the nearest AI line and fires it when you drive along that line past it), with a warning and Snap triggers to AI line when one is far off. |
 | **New level from a model** | Replace a level's road and scenery with your own `.obj` model (with its `.mtl` and textures; images packed in the `.blend` are read straight from it, no Blender needed - keep the .blend beside the .obj; Y-up or Z-up, any scale). Optionally a second `.obj` as the collision mesh (the model is then only drawn), and **Keep everything where it is** for a model built around the level's layout. **Reimport** builds the level again from the same files after you change them in Blender, without moving the start, spawns, water or props. Auto collision makes every face solid and guesses the surface (road, grass, dirt, metal...) from the material names; materials named `nocol` are drive-through. Optional auto slopes turn steps and low cliffs up to a set height into drivable ramps. Optionally clears the level's props, water, enemies and targets; the start moves onto your model. |
 | **15th mission** | **New level…** on the Levels page adds a 15th mission to the game (its unused test-level slot): a new card in the mission menu after Middle East with your own title and briefing, its files in a new `TEST` folder on the disc. It starts as a blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level from a model. A gate (Waypoint) with Objective 0-9 completes that objective (0 = the primary one, needed to pass), -1 ends the mission; gates must reach from below the road surface. It uses Key West 1's music, sky and weapons. |
 | **Objectives per level** | The Level tab lists every objective of the game with a tick box and a number (1 = the primary objective, needed to pass; up to 7). Objectives from other levels count this level's objects that carry their Objective value (Target, AI, SatCom, Waypoint), with an editable value and count, plus two of your own text (destroy targets, reach a checkpoint). Objectives that run on a level's own script (slalom, jumps, escorts, timers) work only in their level. The list shows on the briefing card and pause/review screens. An old save shows its old ticks against a new list: test with a new profile. |
@@ -32,12 +36,14 @@ On first start, point it at your Spy Hunter (USA) ISO on the Home page. No game 
 | **Models & Animations** | Every model in a 3D viewer with textures and wheels, with the animations that drive it (spy car to boat/bike, guns, rockets, weapons-van ramp...); one level or all levels at once, Up/Down to step through the animations. **Export** a model with its textures and one or all of its animations as `.glb` (opens in Blender), or every animated model of every level at once. |
 | **Textures** | Browse the textures of one archive or of the whole game, export PNG (one or all), replace from PNG (one or a folder). |
 | **Audio** | All 359 sounds: music, voice and effects. Play, export WAV, replace from any WAV (converted to the sound's own format). |
-| **Movies** | Every cutscene on the disc (logos, intro, mission briefings, ending, credits, extras) and the looping menu background: watch, export as MP4, replace from any video file (fitted to the PS2's 640x480 with black bars, 30 fps, 48 kHz stereo; the menu background as Sony's IPU format), revert. ffmpeg comes with the Studio. |
+| **Movies** | Every cutscene on the disc (logos, intro, mission briefings, ending, credits, extras) and the looping menu background: watch, export as MP4, replace from any video file (fitted to the PS2's 640x480 with black bars, 30 fps, 48 kHz stereo; the menu background as Sony's IPU format), revert. ffmpeg comes with Satcom. |
 | **Screens** | The 9 full-screen pictures (loading, title and legal screens): export PNG, replace from any picture. |
 | **Mission Text** | Titles, briefings and objectives of the 14 missions in all 5 languages, plus a search of the other texts in the program. |
 | **Hit Points** | Hit points of all 69 vehicle and character types, targets and planes. |
 | **Weapon Damage** | The enemy-class x weapon damage table. |
 | **Target Types** | Model, destructibility, explosion, animation and sound of every target. |
+| **Mod files** | Save the whole mod (every modded file and its settings) as one `.satmod` file to keep, share or switch between mods; loading one first backs up the current mod (last 5 kept). |
+| **Theme** | Every colour of the app (text, panels, buttons, the map and viewers), a wide headings font like the game's menus, capitals, glow and grid; presets Classic, Spy Hunter and Satcom; save your own themes by name or as `.satheme` files. |
 | **Build & Play** | Writes the modded ISO and starts it in PCSX2. Optional **debug mod** in the built disc, on the d-pad in game: Up no-clip, Down free camera, Left freeze time (the world and mission clock stop, your car and camera keep going), Right freeze camera, R3 uncapped framerate, hold R3 + d-pad Up double draw distance (with the sky dome doubled to match); each toggle shows an alert at the top right. The last 5 modded ISOs are kept in an "ISO backups" folder beside the output, with Restore buttons. |
 
 ## Running from source
@@ -59,6 +65,8 @@ cd app
 
 The audio decoder `app\native\shaudio.dll` is included; `app\native\build.bat` rebuilds it with the Visual Studio 2022 Build Tools. It uses tables from [vgmstream](https://github.com/vgmstream/vgmstream) (license in `app\native\VGMSTREAM-COPYING.txt`).
 
+The wide headings font of the themes is [Michroma](https://github.com/googlefonts/Michroma-font) (SIL Open Font License 1.1, `app/web/fonts/OFL.txt`).
+
 ### Linux and macOS (from source)
 
 The Linux AppImage needs none of this; it is built by `scripts/build_appimage.sh` (GitHub Actions runs it for every release).
@@ -70,7 +78,7 @@ python3 -m venv .venv
 ```
 
 - pywebview needs a GUI backend: GTK (on Debian/Ubuntu `sudo apt install python3-gi gir1.2-webkit2-4.1`, then create the venv with `--system-site-packages`) or Qt (`.venv/bin/pip install "pywebview[qt]"`).
-- Music and voice need the audio codec built for your system. With a C compiler installed (e.g. `gcc`) the Studio builds it by itself the first time, into `~/.cache/spy-hunter-studio`, or run `app/native/build.sh`.
+- Music and voice need the audio codec built for your system. With a C compiler installed (e.g. `gcc`) Satcom builds it by itself the first time, into `~/.cache/spy-hunter-studio`, or run `app/native/build.sh`.
 - File dialogs accept upper- and lower-case names and always offer *All files*, so a PCSX2 AppImage or `pcsx2-qt` binary can be picked; if no dialog can open, install `zenity` or `kdialog`, or type the paths into the boxes on Home.
 
 ## Format notes
@@ -79,7 +87,7 @@ python3 -m venv .venv
 - **Levels**: one folder per mission: PG = Proving Grounds, GE = Germany, VE = Venice, KW = Key West, FR = France, PAN = Panama, EN2 = England, MID = Mideast.
 - **OBJECTS.TXT**: blocks `Kind N { Key value ... }` (AI, Target, Weapon, Plane, Waypoint, SatCom, VanDrop, Pfx, Sound, Reverb, Voice, Splash, StartPos). `XYZ` = position, Z up; `HPR` in degrees.
 - **.PCK / .VKI / .WTR**: Paradigm "vk" object streams. `XX.PCK`: world textures, vkTrack (geometry + collision), water copy, sky dome. `XXD.PCK`: models, animations, `*_ext` prop placements.
-- **vkTrack** (`trackfile.py`): header, top kd-tree over groups, materials (first flag word = collision surface), groups of triangle-strip meshes, each with its own kd-tree (one leaf per triangle). Fully rewritable; the Studio rebuilds the trees after every edit.
+- **vkTrack** (`trackfile.py`): header, top kd-tree over groups, materials (first flag word = collision surface), groups of triangle-strip meshes, each with its own kd-tree (one leaf per triangle). Fully rewritable; Satcom rebuilds the trees after every edit.
 - **.AI**: track graph. `lineSplineNode` = f32 length, u16 point count, 28-byte points (position, direction, distance to next), then road edges in centimetres. The same names also appear as references inside the track nodes. Some lines hold one point per unit of length. The file ends with the level-intro camera: two blocks of u16 count, two frame times, (seconds, distance along the following line) keys, then that line.
 - **.WTR**: one vkWaterGeom per water body: width, height, colour, 4x4 matrix, a mask of 16-unit cells.
 - **Prop placements**: an `*_ext.vk` model's root holds vkModelRef children (model name, flags, 4x4 matrix).

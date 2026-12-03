@@ -2,7 +2,7 @@
 # Start an AppImage once on a virtual display: the page must boot and reach Python, and
 # the log must not show the host's graphics stack failing to load (the 1.3.2 AppImage
 # carried an old libstdc++ that broke Mesa on current distros such as Arch / CachyOS).
-#   scripts/smoke_appimage.sh Spy-Hunter-Studio-x.y.z-x86_64.AppImage
+#   scripts/smoke_appimage.sh Satcom-x.y.z-x86_64.AppImage
 set -uo pipefail
 APP="$(readlink -f "$1")"
 chmod +x "$APP"

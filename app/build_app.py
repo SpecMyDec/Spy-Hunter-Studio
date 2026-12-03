@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Freeze Spy Hunter Studio into a folder app with PyInstaller.
+"""Freeze Satcom (formerly Spy Hunter Studio) into a folder app with PyInstaller.
 
     ..\\.venv\\Scripts\\python.exe build_app.py            build + self-test
     ..\\.venv\\Scripts\\python.exe build_app.py --install  also copy to the install folder
 
-Output: dist/Spy Hunter Studio/Spy Hunter Studio.exe (+ a zip next to it).
+Output: dist/Satcom/Satcom.exe (+ a zip next to it).
 The workspace folder (settings + modded files) sits next to the exe and is
 never part of the build, so installing over an old copy keeps your mods.
 """
@@ -15,8 +15,10 @@ import subprocess
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-NAME = 'Spy Hunter Studio'
-INSTALL = os.path.join(os.path.dirname(HERE), NAME)
+NAME = 'Satcom'
+# the install folder keeps its old name: the workspace (settings + mods) lives in it
+INSTALL = os.path.join(os.path.dirname(HERE), 'Spy Hunter Studio')
+OLD_EXE = 'Spy Hunter Studio.exe'      # the program's name before 1.16
 
 
 def check_js():
@@ -61,7 +63,7 @@ def main():
     out = os.path.join(HERE, 'dist', NAME)
     sys.path.insert(0, HERE)
     from SpyHunter_Studio import VERSION
-    z = shutil.make_archive(os.path.join(HERE, 'dist', f'Spy-Hunter-Studio-{VERSION}'), 'zip', os.path.join(HERE, 'dist'), NAME)
+    z = shutil.make_archive(os.path.join(HERE, 'dist', f'Satcom-{VERSION}'), 'zip', os.path.join(HERE, 'dist'), NAME)
     print('built', out, '\nzip', z)
     if a.install:
         os.makedirs(INSTALL, exist_ok=True)
@@ -73,6 +75,9 @@ def main():
                 shutil.copytree(s, d)
             else:
                 shutil.copy2(s, d)
+        old = os.path.join(INSTALL, OLD_EXE)
+        if os.path.isfile(old):
+            os.remove(old)   # it would start the new files under the old name
         shutil.rmtree(out)   # only the installed copy remains to be opened
         print('installed to', INSTALL)
 

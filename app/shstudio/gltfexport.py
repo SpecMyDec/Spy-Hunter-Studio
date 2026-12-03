@@ -259,7 +259,7 @@ def build_glb(rig, anims, textures, alpha, name='model', mode_anim=None, base_an
     for n in gnodes:
         if not n.get('children'):
             n.pop('children', None)
-    gl = {'asset': {'version': '2.0', 'generator': 'Spy Hunter Studio'},
+    gl = {'asset': {'version': '2.0', 'generator': 'Satcom (Spy Hunter modding tool)'},
           'scene': 0, 'scenes': [{'name': name, 'nodes': [0]}], 'nodes': gnodes,
           'meshes': meshes, 'materials': materials, 'accessors': buf.accessors,
           'bufferViews': buf.views, 'buffers': [{'byteLength': 0}]}

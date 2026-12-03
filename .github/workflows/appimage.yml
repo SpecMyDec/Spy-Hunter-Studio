@@ -50,12 +50,12 @@ jobs:
         run: PYTHON=python bash scripts/build_appimage.sh
 
       - name: Start it on Ubuntu
-        run: bash scripts/smoke_appimage.sh Spy-Hunter-Studio-*-x86_64.AppImage
+        run: bash scripts/smoke_appimage.sh Satcom-*-x86_64.AppImage
 
       - uses: actions/upload-artifact@v4
         with:
           name: appimage
-          path: Spy-Hunter-Studio-*-x86_64.AppImage
+          path: Satcom-*-x86_64.AppImage
           retention-days: 7
 
   arch:
@@ -72,7 +72,7 @@ jobs:
         with:
           name: appimage
       - name: Start it on Arch Linux
-        run: bash scripts/smoke_appimage.sh Spy-Hunter-Studio-*-x86_64.AppImage
+        run: bash scripts/smoke_appimage.sh Satcom-*-x86_64.AppImage
 
   publish:
     needs: [build, arch]
@@ -85,4 +85,4 @@ jobs:
       - name: Attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" Spy-Hunter-Studio-*-x86_64.AppImage --clobber -R "${{ github.repository }}"
+        run: gh release upload "$TAG" Satcom-*-x86_64.AppImage --clobber -R "${{ github.repository }}"
