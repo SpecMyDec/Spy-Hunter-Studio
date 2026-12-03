@@ -21,6 +21,15 @@ folder TEST on the disc (the ISO builder adds the folder). The patch:
 * getLevelName(0) (pause / review screens) returns the mission's name instead of
   "TEST TRACK".
 
+* MORE CUSTOM LEVELS in the same slot: each has its own disc folder whose four letters are
+  also its file stem (TEST: TEST.PCK...; T001: T001.PCK, MPT001.PCK, T001.AI...). On card 15,
+  L1/R1 (or Left/Right) - ShMenu1's empty l1/r1/left/right vtable entries - pick the next or
+  previous one: the cave rewrites 'TEST' in every level-0 path (the 8 archive paths in the
+  program's tables and the 5 field paths here) with that level's letters, and copies its
+  name, card texts and number into the live buffers and into card 0. They share level 0's
+  save record and the slot's settings (music, weapons, objectives...). The first level's
+  letters are written into the paths at build time.
+
 The cave: the second half of ShArtGui::addMenu (levelmods.py uses the first 0x800 bytes)."""
 import struct
 
@@ -45,11 +54,17 @@ FIELDS = [  # ShLevel field, the cdrom path the game opens
 ]
 TEXTS = [  # (key, card offset, room incl. NUL, default)
     ('name1', 0x20, 30, 'NEW'), ('name2', 0x3e, 30, 'MISSION'), ('number', 0x98, 3, '15'),
-    ('brief1', 0x9b, 100, 'A CUSTOM MISSION'), ('brief2', 0xff, 100, 'MADE WITH SPY HUNTER STUDIO.'),
+    ('brief1', 0x9b, 100, 'A CUSTOM MISSION'), ('brief2', 0xff, 100, 'MADE WITH SATCOM.'),
     ('brief3', 0x163, 100, ''), ('brief4', 0x1c7, 100, ''), ('brief5', 0x22b, 97, ''),
 ]
 NAME_ROOM = 40
 HINT_CALLS = [0x1a8d00, 0x1a8d60]                    # jal getNextLevel before the 9-line tables
+# level 0's archive paths in the program's file tables ('\\TEST\\TEST.PCK;1', 'TEST/TEST.PCK'...)
+ELF_PATHS = [0x3cda98, 0x3cdba0, 0x3cdca8, 0x3cdd98, 0x3cde88, 0x3cdff0, 0x3ce158, 0x3ce248]
+SEL_LEVEL = 0x37405c                                 # ShMenu1's selected level
+PLAY_MOVE = 0x19d2d8                                 # ShMSetupState::playSoundMove
+VT_SITES = {0x3fe8c4: 0x16f790, 0x3fe8cc: 0x16f798, 0x3fe8e4: 0x16fa30, 0x3fe8ec: 0x16fa38}  # r1 l1 left right
+VT_DIR = {0x3fe8c4: 'cyc_r', 0x3fe8cc: 'cyc_l', 0x3fe8e4: 'cyc_l', 0x3fe8ec: 'cyc_r'}
 
 # (vaddr, original word, new word or a label to call/jump) - checked against the program
 J = lambda a: 0x08000000 | (a >> 2)          # noqa: E731
@@ -92,8 +107,38 @@ def _cstr(elf, va, n):
 DEBUG_LOG = None          # tests: a vaddr; objectiveComplete then logs its ids there (count at +0)
 
 
-def _build(elf, texts, name):
-    """The cave's code and data (bytes) and its labels."""
+def variant_bytes(variants):
+    """Each custom level's record: its 4 folder letters, then name, card texts (the number
+    is its card number: 15, 16...) NUL-terminated, cut to their room."""
+    out = []
+    for k, v in enumerate(variants):
+        b = bytearray(v['folder'].upper().encode('latin1')[:4].ljust(4, b'_'))
+        b += (v.get('name') or 'NEW MISSION').upper().encode('latin1', 'replace')[:NAME_ROOM - 1] + b'\0'
+        for key, _off, room, _d in TEXTS:
+            t = str(15 + k) if key == 'number' else (v.get(key) or '')
+            b += t.upper().encode('latin1', 'replace')[:room - 1] + b'\0'
+        out.append(bytes(b))
+    return out
+
+
+def _path_sites(s, base):
+    """Addresses of each 'TEST' in a path string at base."""
+    out, i = [], s.find('TEST')
+    while i >= 0:
+        out.append(base + i)
+        i = s.find('TEST', i + 4)
+    return out
+
+
+def _build(elf, texts, name, variants=None):
+    """The cave's code and data (bytes) and its labels. variants: the custom levels
+    [{'folder', 'name', texts...}] (the first one's texts are the live ones at start)."""
+    if variants:
+        texts = {k: variants[0].get(k) for k, *_r in TEXTS}
+        texts['number'] = '15'
+        name = (variants[0].get('name') or 'NEW MISSION').upper()
+    folder0 = (variants[0]['folder'] if variants else FOLDER).upper()
+    nvar = len(variants or [])
     a = Asm(BASE)
 
     # ---- factory: level 0 -> a Key West level with our vtable and paths
@@ -263,6 +308,84 @@ def _build(elf, texts, name):
     a.jr('ra')
     a.addiu('sp', 'sp', 0x10)
 
+    # ---- L1/R1 on card 15: the next / previous custom level (see the module notes)
+    if nvar > 1:
+        a.label('cyc_r')
+        a.b('cyc')
+        a.addiu('t9', 'zero', 1)
+        a.label('cyc_l')
+        a.addiu('t9', 'zero', -1)
+        a.label('cyc')
+        a.lui('t0', SEL_LEVEL >> 16)
+        a.lw('t0', SEL_LEVEL & 0xffff, 't0')
+        a.bne('t0', 'zero', 'cyc_ret')
+        a.nop()
+        a.addiu('sp', 'sp', -0x30)
+        a.sd('ra', 0x20, 'sp')
+        a.sd('s0', 0, 'sp')
+        a.sd('s1', 8, 'sp')
+        a.sd('s2', 0x10, 'sp')
+        a.move('s2', 'a0')
+        a.li('t1', 'cur')
+        a.lw('t2', 0, 't1')
+        a.addu('t2', 't2', 't9')
+        a.slt('t3', 't2', 'zero')
+        a.beq('t3', 'zero', 'cyc_hi')
+        a.nop()
+        a.addiu('t2', 'zero', nvar - 1)
+        a.label('cyc_hi')
+        a.slti('t3', 't2', nvar)
+        a.bne('t3', 'zero', 'cyc_ok')
+        a.nop()
+        a.move('t2', 'zero')
+        a.label('cyc_ok')
+        a.sw('t2', 0, 't1')
+        a.li('t1', 'vartab')
+        a.sll('t3', 't2', 2)
+        a.addu('t1', 't1', 't3')
+        a.lw('s0', 0, 't1')
+        a.li('s1', 'sites')
+        a.label('cyc_site')
+        a.lw('t4', 0, 's1')
+        a.beq('t4', 'zero', 'cyc_sdone')
+        a.nop()
+        for i in range(4):
+            a.lbu('t5', i, 's0')
+            a.sb('t5', i, 't4')
+        a.b('cyc_site')
+        a.addiu('s1', 's1', 4)
+        a.label('cyc_sdone')
+        a.addiu('s0', 's0', 4)
+        for n, key in enumerate(['name'] + [k for k, *_r in TEXTS]):
+            a.li('a0', 'name' if key == 'name' else f'txt_{key}')
+            a.jal(STRCPY)
+            a.move('a1', 's0')
+            a.label(f'cyc_adv{n}')
+            a.lbu('t5', 0, 's0')
+            a.bne('t5', 'zero', f'cyc_adv{n}')
+            a.addiu('s0', 's0', 1)
+        a.lw('s1', 0x94, 's2')                         # card 0, shown now
+        a.beq('s1', 'zero', 'cyc_snd')
+        a.nop()
+        for key, off, _room, _d in TEXTS:
+            a.addiu('a0', 's1', off)
+            a.li('a1', f'txt_{key}')
+            a.jal(STRCPY)
+            a.nop()
+        a.label('cyc_snd')
+        a.jal(INSTANCE)
+        a.nop()
+        a.jal(PLAY_MOVE)
+        a.move('a0', 'v0')
+        a.ld('ra', 0x20, 'sp')
+        a.ld('s0', 0, 'sp')
+        a.ld('s1', 8, 'sp')
+        a.ld('s2', 0x10, 'sp')
+        a.addiu('sp', 'sp', 0x30)
+        a.label('cyc_ret')
+        a.jr('ra')
+        a.nop()
+
     # ---- data
     while (a.pc - BASE) % 16:
         a.nop()
@@ -276,7 +399,7 @@ def _build(elf, texts, name):
             a.word(w)
     for k, (_off, p) in enumerate(FIELDS):
         a.label(f'path{k}')
-        a.raw(p.encode('latin1') + b'\0')
+        a.raw(p.replace('TEST', folder0).encode('latin1') + b'\0')
     a.label('hints')                                  # the 9 lines for level 0
     for key in ('brief1', 'brief2', 'brief3', 'brief4', 'brief5', None, None, None, None):
         if key:
@@ -290,8 +413,32 @@ def _build(elf, texts, name):
     for key, _off, room, _d in TEXTS:
         a.label(f'txt_{key}')
         a.raw((texts.get(key) or '').upper().encode('latin1', 'replace')[:room - 1].ljust(room + (-room % 4), b'\0'))
+    if nvar > 1:
+        while (a.pc - BASE) % 4:
+            a.raw(b'\0')
+        a.label('cur')
+        a.word(0)
+        a.label('sites')                              # every 'TEST' in the level-0 paths
+        for va in ELF_PATHS:
+            o = hitpoints.v2o(elf, va)
+            s = elf[o:elf.index(b'\0', o)].decode('latin1')
+            for x in _path_sites(s, va):
+                a.word(x)
+        pos = {}
+        for k, (_off, p) in enumerate(FIELDS):
+            pos[k] = _path_sites(p, 0)
+        for k, offs in pos.items():
+            for i in offs:
+                a._emit(lambda pc, k=k, i=i: a.labels[f'path{k}'] + i)
+        a.word(0)
+        a.label('vartab')
+        for k in range(nvar):
+            a.addr_word(f'var{k}')
+        for k, rec in enumerate(variant_bytes(variants)):
+            a.label(f'var{k}')
+            a.raw(rec)
     code = a.assemble()
-    assert len(code) <= SIZE, len(code)
+    assert len(code) <= SIZE, f'custom levels: {len(code)} of {SIZE} bytes (shorter texts or fewer levels)'
     return code, dict(a.labels)
 
 
@@ -311,19 +458,35 @@ def get(elf):
     return out
 
 
-def patch(elf, orig, texts=None, name=None):
-    """The slot on (or its texts changed)."""
-    cur = get(elf)
-    t = {k: cur[k] for k, *_r in TEXTS}
-    t.update({k: v for k, v in (texts or {}).items() if k in t})
-    nm = (name if name is not None else cur['name']) or 'NEW MISSION'
+def patch(elf, orig, texts=None, name=None, variants=None):
+    """The slot on (or its texts changed). variants: every custom level in card order
+    [{'folder', 'name', texts...}]; without it one level in TEST with texts/name."""
+    if variants:
+        t, nm = {}, ''
+    else:
+        cur = get(elf)
+        t = {k: cur[k] for k, *_r in TEXTS}
+        t.update({k: v for k, v in (texts or {}).items() if k in t})
+        nm = (name if name is not None else cur['name']) or 'NEW MISSION'
+    for va in ELF_PATHS:
+        o = hitpoints.v2o(orig, va)
+        assert b'TEST' in orig[o:orig.index(b'\0', o)], f'unexpected program at {va:#x}'
+    for va, fn in VT_SITES.items():
+        assert _w(orig, va) == fn, f'unexpected program at {va:#x}'
     for va, (old, _new) in SITES_FIXED.items():
         w = _w(orig, va)
         assert w == old, f'unexpected program at {va:#x}: {w:#010x}'
     for va in HINT_CALLS:
         assert _w(orig, va) == JAL(0x12f310), f'unexpected program at {va:#x}'
-    code, L = _build(orig, t, nm.upper())
+    code, L = _build(orig, t, nm.upper(), variants)
     b = bytearray(elf)
+    folder0 = (variants[0]['folder'] if variants else FOLDER).upper().encode('latin1')
+    for va in ELF_PATHS:                              # the first custom level's folder and stem
+        o = hitpoints.v2o(orig, va)
+        e = orig.index(b'\0', o)
+        b[o:e] = orig[o:e].replace(b'TEST', folder0)
+    for va, fn in VT_SITES.items():                   # L1/R1/Left/Right on the mission cards
+        _put(b, va, L[VT_DIR[va]] if variants and len(variants) > 1 else fn)
     o = hitpoints.v2o(b, BASE)
     b[o:o + len(code)] = code
     b[o + len(code):o + SIZE] = orig[o + len(code):o + SIZE]
@@ -350,6 +513,10 @@ def restore(elf, orig):
     b = bytearray(elf)
     o = hitpoints.v2o(b, BASE)
     b[o:o + SIZE] = orig[o:o + SIZE]
-    for va in list(SITES_FIXED) + HINT_CALLS + [0x1a73f4, 0x16e4c4, 0x16e4c8, 0x16f870, 0x16f8d4, 0x16f824, 0x175b3c, 0x175b44]:
+    for va in list(SITES_FIXED) + HINT_CALLS + list(VT_SITES) + [0x1a73f4, 0x16e4c4, 0x16e4c8, 0x16f870, 0x16f8d4, 0x16f824, 0x175b3c, 0x175b44]:
         _put(b, va, _w(orig, va))
+    for va in ELF_PATHS:
+        o = hitpoints.v2o(orig, va)
+        e = orig.index(b'\0', o)
+        b[o:e] = orig[o:e]
     return bytes(b)

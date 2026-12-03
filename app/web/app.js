@@ -218,12 +218,13 @@ async function initLevels() {
   });
   $('#objSearch').addEventListener('input', renderObjList);
   $('#lvNew').addEventListener('click', async () => {
-    if (!STATE.mission15 && confirm('Add a 15th mission to the game?\n\nThe game has an unused level slot: it becomes a new mission in the mission menu, after Middle East, with your own title and briefing. It starts as a blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level from a model.\n\nOK = add the 15th mission.\nCancel = build a new level from a model in this level’s place instead.')) {
-      const r = await call('mission_set', true);
+    const n = (STATE.custom_levels || []).length;
+    if (confirm((n ? `Add another custom level? (you have ${n})\n\nCustom levels share mission card 15 in the game's mission menu (after Middle East): L1 / R1 on that card flips between them, each with its own title, briefing and level files.` : 'Add a custom level to the game?\n\nThe game has an unused level slot: it becomes mission card 15 in the mission menu, after Middle East, with your own title and briefing. Add more later: L1 / R1 on card 15 flips between them.') + '\n\nA new one starts as a blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level from a model.\n\nOK = add a custom level.\nCancel = build a new level from a model in this level’s place instead.')) {
+      const r = await call('custom_level_add', '');
       if (!r || r.error) return;
       await refreshState();
-      rebuildLevelSelect('TEST');
-      toast('15th mission added: it is the last entry of the level list');
+      rebuildLevelSelect(r.code);
+      toast(`Custom level ${r.code} added: it is at the end of the level list`);
       return;
     }
     // the New level section lives in the World tab of the 3D view
@@ -528,24 +529,31 @@ async function renderLevelSettings(force = false) {
       inputs[key] = i;
       return el('label', { class: 'small', style: 'display:block;margin:3px 0' }, label, i);
     };
-    box.append(sec('15th mission',
-      el('p', { class: 'hint' }, 'In the mission menu after Middle East (press Up on mission 1). It is the game’s unused test-level slot, built on the Key West 1 level: Revert level gives back the blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level…'),
+    const code = LV.data.code, many = (S.customs || []).length;
+    const title = el('input', { value: T.title || '', maxlength: 40, style: 'width:100%' });
+    const move = async d => { const r = await call('custom_level_move', code, d); if (r && !r.error) { await refreshState(); rebuildLevelSelect(code); toast('Order changed (the first one shows when the mission menu opens)'); } };
+    box.append(sec(`Custom level ${code} · card ${T.number}${many > 1 ? ` (${T.index + 1} of ${many})` : ''}`,
+      el('p', { class: 'hint' }, 'Mission card 15 in the game’s mission menu (press Up on mission 1). ' + (many > 1 ? 'Your custom levels share it: L1 / R1 (or Left / Right) on the card flips between them, and the card number shows which one (15, 16...). ' : 'Add more custom levels with New level…: L1 / R1 on card 15 then flips between them. ') + 'It is the game’s unused test-level slot, built on the Key West 1 level: Revert level gives back the blank mission (a start, an objective gate and the end gate) on a copy of Key West 1; give it your own road with New level…'),
+      el('label', { class: 'small', style: 'display:block;margin:3px 0' }, 'Name in this list', title),
       field('name', 'Mission name (pause and results screens)'),
-      el('div', { class: 'row gap' }, field('name1', 'Card title, line 1'), field('name2', 'line 2'), field('number', 'No.')),
+      el('div', { class: 'row gap' }, field('name1', 'Card title, line 1'), field('name2', 'line 2')),
       field('brief1', 'Briefing'), field('brief2', ''), field('brief3', ''), field('brief4', ''), field('brief5', ''),
       el('div', { class: 'row gap', style: 'margin-top:6px' },
         el('button', { class: 'primary', onclick: async () => {
-          const texts = {}; for (const k in inputs) texts[k] = inputs[k].value;
-          const r = await call('mission_set', null, texts);
-          if (r && !r.error) { toast('Mission texts saved (they go into the next built disc)'); renderLevelSettings(true); }
+          const texts = { title: title.value }; for (const k in inputs) texts[k] = inputs[k].value;
+          const r = await call('custom_level_set', code, texts);
+          if (r && !r.error) { uiSound('FE_Confirm3'); await refreshState(); rebuildLevelSelect(code); toast('Texts saved (they go into the next built disc)'); }
         } }, 'Save texts'),
+        many > 1 ? el('button', { disabled: T.index === 0, onclick: () => move(-1), title: 'Earlier on card 15' }, '\u2191 Earlier') : null,
+        many > 1 ? el('button', { disabled: T.index === many - 1, onclick: () => move(1), title: 'Later on card 15' }, '\u2193 Later') : null,
         el('button', { class: 'danger', onclick: async () => {
-          if (!confirm('Take the 15th mission off the disc? Its files are kept: add it again with New level… to get it back as it was.')) return;
-          const r = await call('mission_set', false);
-          if (r && !r.error) { await refreshState(); rebuildLevelSelect('KW1'); toast('15th mission off'); }
-        } }, 'Remove the 15th mission')),
+          if (!confirm(`Delete the custom level ${code} (${T.title || T.name})?\n\nIt goes off the level list and the disc. Its files are moved to "Deleted levels" in the workspace folder, not thrown away.`)) return;
+          lvSetDirty(false);
+          const r = await call('custom_level_delete', code);
+          if (r && !r.error) { uiSound('FE_Denied'); applyState(r); rebuildLevelSelect((r.custom_levels || [])[0] || 'KW1'); toast(`${code} deleted` + (r.kept ? ' (files kept in "Deleted levels")' : '')); }
+        } }, 'Delete this level')),
       el('p', { class: 'hint' }, 'Objectives: a Waypoint (gate) with Objective 0 to 9 completes that objective - 0 is the primary one, needed to pass the mission; Objective -1 is the end of the mission. A gate must reach from below the road surface (its LeftXYZ / RightXYZ a little under the road, Height about 8), or the car passes over it.')));
-    box.append(el('p', { class: 'hint' }, 'Music, sky and weapons: the mission uses Key West 1’s (it is built by that level’s program); change them on Key West 1’s Level tab.'));
+    box.append(el('p', { class: 'hint' }, 'Music, sky and weapons: custom levels use Key West 1’s (they are built by that level’s program); change them on Key West 1’s Level tab.' + (many > 1 ? ' Objectives, draw distance and the player car are shared by all custom levels (they are one mission slot in the game).' : '')));
   }
 
   if (!S.mission) {

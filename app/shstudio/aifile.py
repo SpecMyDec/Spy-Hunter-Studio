@@ -180,14 +180,17 @@ NEEDED = {
 
 def needed(code):
     """{segment name: what the game uses it for} for a level folder."""
-    return {f'ShTrackNode{n}': why for n, why in NEEDED.get(str(code).upper(), {}).items()}
+    code = str(code).upper()
+    if re.fullmatch(r'T\d{3}', code):          # more custom levels: the same class as TEST
+        code = 'TEST'
+    return {f'ShTrackNode{n}': why for n, why in NEEDED.get(code, {}).items()}
 
 
 def required_names(elf, orig_ai, code=None):
     """Segment names the game program looks up for this level, of those the level ships.
     With the level code: the real per-level lookups (NEEDED). Without: every ShTrackNode
     name in the program (the old, far too wide rule)."""
-    if code is not None and str(code).upper() in NEEDED:
+    if code is not None and (str(code).upper() in NEEDED or re.fullmatch(r'T\d{3}', str(code).upper())):
         used = set(needed(code))
     else:
         used = {m.group().decode() for m in SEG_RE.finditer(elf)}

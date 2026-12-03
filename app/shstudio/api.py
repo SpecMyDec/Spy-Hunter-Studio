@@ -66,7 +66,7 @@ class Api(MediaMixin):
             engine = ''
         return {'settings': s, 'iso_ok': ok, 'iso_msg': msg,
                 'levels': [{'code': c, 'name': n} for c, n in self._levels()],
-                'mission15': self._p.mission_on(),
+                'mission15': self._p.mission_on(), 'custom_levels': self._p.custom_codes(),
                 'modded': self._p.modded_files(), 'workspace': self._p.root, 'engine': engine}
 
     @safe
@@ -551,20 +551,20 @@ class Api(MediaMixin):
                 else:
                     self._p.write(ELF, nd)
                 reverted.append(ELF)
-        if code == MISSION and self._p.mission_on():
-            self._p.write(f'{MISSION}/OBJECTS.TXT', self._blank_mission())
+        if self._p.is_custom(code):
+            self._p.write(f'{code}/OBJECTS.TXT', self._blank_mission())
             self._sync_mission_sky()
         _ld = dict(self._p.settings.get('leveldraw') or {})
-        if code in _ld:                          # draw distance and sky turn too
+        if code in _ld and not self._p.is_custom(code):                          # draw distance and sky turn too
             del _ld[code]
             self._p.set('leveldraw', _ld)
             reverted.append('draw distance')
         _ob = dict(self._p.settings.get('objectives') or {})
-        if code in _ob:                          # the level's own objectives list goes too
+        if code in _ob and not self._p.is_custom(code):                          # the level's own objectives list goes too
             del _ob[code]
             self._p.set('objectives', _ob)
             reverted.append('objectives')
-        if self._p.is_modded(ELF) and code != MISSION:   # music, sky and weapons back to the game's
+        if self._p.is_modded(ELF) and not self._p.is_custom(code):   # music, sky and weapons back to the game's
             from . import levelmods
             cur, orig = self._p.read(ELF), self._p.read(ELF, original=True)
             nd = levelmods.restore_level(cur, orig, code)
@@ -628,11 +628,11 @@ class Api(MediaMixin):
         from . import levelmods as M
         elf = self._p.read(ELF)
         orig = self._p.read(ELF, original=True)
-        if code == MISSION:
+        if self._p.is_custom(code):
             dp = self._level_arcs(code)[0][1]
-            return {'mission': True, 'shared_with': 'KW1',
+            return {'mission': True, 'shared_with': 'KW1', 'customs': self._p.custom_codes(),
                     'sun': M.sun_get(self._p.read(dp)), 'sun_default': M.sun_get(self._p.read(dp, original=True)),
-                    'texts': self.mission_get(), 'draw': self._draw_of(code)}
+                    'texts': self.custom_level_get(code), 'draw': self._draw_of(code)}
         mi, mo = M.music_get(elf, code), M.music_get(orig, code)
         sky, sky0 = M.sky_get(elf, code), M.sky_get(orig, code)
         dp = self._level_arcs(code)[0][1]
@@ -649,8 +649,12 @@ class Api(MediaMixin):
             'draw': self._draw_of(code),
         }
 
+    def _slot(self, code):
+        """Settings key of a level: every custom level shares level 0's ('TEST')."""
+        return MISSION if self._p.is_custom(code) else code
+
     def _draw_of(self, code):
-        v = (self._p.settings.get('leveldraw') or {}).get(code) or {}
+        v = (self._p.settings.get('leveldraw') or {}).get(self._slot(code)) or {}
         return {'dist': float(v.get('dist') or 1), 'sky_rot': int(v.get('sky_rot') or 0)}
 
     @safe
@@ -658,6 +662,7 @@ class Api(MediaMixin):
         """Draw distance (1-5x) and sky dome turn (0-359 degrees) of a level (leveldraw.py,
         patched into the built disc)."""
         from . import leveldraw
+        code = self._slot(code)
         allv = dict(self._p.settings.get('leveldraw') or {})
         cur = dict(allv.get(code) or {})
         if dist is not None:
@@ -722,6 +727,7 @@ class Api(MediaMixin):
     def objectives_get(self, code):
         """Every objective the level can use (objectives.py), with this level's choice."""
         from . import objectives as O
+        code = self._slot(code)
         elf = self._p.read(ELF)
         allv = dict(self._p.settings.get('objectives') or {})
         saved = allv.get(code)
@@ -762,6 +768,7 @@ class Api(MediaMixin):
         """rows: [{key, order, id?, need?, text?}] of the ticked objectives; None (or the
         level's own list unchanged) = the game's objectives."""
         from . import objectives as O
+        code = self._slot(code)
         allv = dict(self._p.settings.get('objectives') or {})
         if rows is None:
             allv.pop(code, None)
@@ -930,51 +937,171 @@ class Api(MediaMixin):
 
     # ------------------------------------------------------------ player car
     def _level_no(self, code):
-        if code == MISSION:
-            return 0                              # the 15th mission is the game's level 0
+        if self._p.is_custom(code) or code == MISSION:
+            return 0                              # custom levels are the game's level 0
         return [c for c, _n in LEVELS].index(code) + 1
 
     def _levels(self):
         """The levels to edit: the 14, and the 15th mission when it is on."""
-        return list(LEVELS) + ([(MISSION, (self._p.settings.get('mission15') or {}).get('title') or MISSION_NAME)]
-                               if self._p.mission_on() else [])
+        return list(LEVELS) + [(c['folder'], c.get('title') or (c.get('name') or '').title() or MISSION_NAME)
+                               for c in self._p.custom_levels()]
 
-    # ------------------------------------------------------------ the 15th mission
-    @safe
-    def mission_get(self):
-        """The 15th mission (newslot.py): on or off, its menu card and briefing texts."""
+    # ------------------------------------------------------------ custom levels (card 15)
+    def _custom_check(self, cl):
+        """The levels' texts must fit the program's room (newslot.py raises otherwise)."""
         from . import newslot
-        m = dict(self._p.settings.get('mission15') or {})
-        out = {'enabled': bool(m.get('enabled')), 'name': m.get('name') or 'NEW MISSION'}
-        for k, _o, room, d in newslot.TEXTS:
-            out[k] = m.get(k, d)
-        out['rooms'] = {k: room - 1 for k, _o, room, _d in newslot.TEXTS}
+        if cl:
+            try:
+                newslot._build(self._p.read(ELF, original=True), {}, '', cl)
+            except AssertionError:
+                raise ValueError('The custom levels\' names and briefings do not fit in the game program any more: '
+                                 'shorten some texts or delete a level.') from None
+
+    @safe
+    def custom_levels_list(self):
+        return {'levels': [{'code': c['folder'], 'title': c.get('title') or '', 'name': c.get('name') or ''}
+                           for c in self._p.custom_levels()]}
+
+    @safe
+    def custom_level_get(self, code):
+        """One custom level: its menu card, briefing and name, and the room for each."""
+        from . import newslot
+        cl = self._p.custom_levels()
+        codes = [c['folder'] for c in cl]
+        k = codes.index(code)
+        m = cl[k]
+        out = {'code': code, 'index': k, 'count': len(cl), 'name': m.get('name') or 'NEW MISSION',
+               'title': m.get('title') or ''}
+        for key, _o, room, d in newslot.TEXTS:
+            out[key] = str(15 + k) if key == 'number' else m.get(key, d)
+        out['rooms'] = {key: room - 1 for key, _o, room, _d in newslot.TEXTS}
         out['rooms']['name'] = newslot.NAME_ROOM - 1
         return out
 
     @safe
-    def mission_set(self, enabled=None, texts=None):
-        """Switch the 15th mission on / off, or change its texts. Switching it on the
-        first time gives it a blank mission: only the start, an objective gate and the end
-        gate along the road (its level is a copy of Key West 1 until you change it)."""
+    def custom_level_add(self, title=''):
+        """A new custom level: its own folder (TEST, then T001, T002...), a blank mission on
+        a copy of Key West 1, on card 15 (L1/R1 picks it in the game)."""
         from . import newslot
-        m = dict(self._p.settings.get('mission15') or {})
-        if enabled is not None:
-            m['enabled'] = bool(enabled)
-        for k, v in (texts or {}).items():
-            if k == 'name' or k in {t[0] for t in newslot.TEXTS}:
-                m[k] = str(v or '')[:newslot.NAME_ROOM - 1 if k == 'name' else 99].upper()
-        self._p.set('mission15', m)
-        made = False
-        if m.get('enabled') and not self._p.is_modded(f'{MISSION}/OBJECTS.TXT'):
-            self._p.write(f'{MISSION}/OBJECTS.TXT', self._blank_mission())
-            made = True
-        if m.get('enabled'):
-            self._sync_mission_sky()
-        r = self.mission_get()
-        r['made_blank'] = made
-        r['modded'] = self._p.modded_files()
-        return r
+        cl = self._p.custom_levels()
+        used = {c['folder'] for c in cl}
+        code = MISSION if MISSION not in used else next(f'T{n:03d}' for n in range(1, 1000) if f'T{n:03d}' not in used)
+        n = len(cl)
+        lvl = {'folder': code, 'title': (title or f'Custom level {n + 1}').strip()[:40],
+               'name': (title or f'NEW MISSION {n + 1}').upper()[:newslot.NAME_ROOM - 1]}
+        for key, _o, _room, d in newslot.TEXTS:
+            lvl[key] = d
+        if n:
+            lvl['brief5'] = 'L1 / R1: OTHER CUSTOM LEVELS'
+        stale = os.path.join(self._p.mods, code)
+        back = False
+        if os.path.isdir(stale):
+            if code == MISSION:                   # a 15th mission removed with 1.17 or older: it comes back as it was
+                old = dict(self._p.settings.get('mission15') or {})
+                old.pop('enabled', None)
+                lvl.update({k: v for k, v in old.items() if k in lvl or k == 'title'})
+                back = True
+            else:                                 # leftovers: kept aside, never mixed in
+                import shutil
+                import time
+                dst = os.path.join(self._p.root, 'Deleted levels')
+                os.makedirs(dst, exist_ok=True)
+                shutil.move(stale, os.path.join(dst, f'{code} {time.strftime("%Y-%m-%d %H-%M-%S")} (leftover)'))
+        self._custom_check(cl + [lvl])
+        self._p.set_custom_levels(cl + [lvl])
+        if not back or not self._p.is_modded(f'{code}/OBJECTS.TXT'):
+            self._p.write(f'{code}/OBJECTS.TXT', self._blank_mission())
+        self._sync_mission_sky()
+        first = cl[0]['folder'] if cl else None   # the slot's player car reaches the new level too
+        ps = (self._p.settings.get('player_stages') or {}).get(first) if first else None
+        if ps:
+            from . import playercar
+            self.player_car_set(code, playercar.get(self._p.read(ELF), 0) & 3, ps, _one=True)
+        self._arc.clear()
+        self._types_cache = None
+        return {'code': code, 'levels': self.custom_levels_list()['levels'], 'modded': self._p.modded_files()}
+
+    @safe
+    def custom_level_set(self, code, texts):
+        """A custom level's texts: name (pause/results), title (the Studio's list), card
+        lines and briefing (the card number is its place: 15, 16...)."""
+        from . import newslot
+        cl = self._p.custom_levels()
+        k = [c['folder'] for c in cl].index(code)
+        for key, v in (texts or {}).items():
+            if key == 'title':
+                cl[k]['title'] = str(v or '').strip()[:40]
+            elif key == 'name' or key in {t[0] for t in newslot.TEXTS if t[0] != 'number'}:
+                cl[k][key] = str(v or '')[:newslot.NAME_ROOM - 1 if key == 'name' else 99].upper()
+        self._custom_check(cl)
+        self._p.set_custom_levels(cl)
+        return self.custom_level_get(code)
+
+    @safe
+    def custom_level_move(self, code, delta):
+        """Its place on card 15 (the first one shows when the menu opens)."""
+        cl = self._p.custom_levels()
+        k = [c['folder'] for c in cl].index(code)
+        j = max(0, min(len(cl) - 1, k + int(delta)))
+        cl.insert(j, cl.pop(k))
+        self._p.set_custom_levels(cl)
+        return self.custom_levels_list()
+
+    @safe
+    def custom_level_delete(self, code):
+        """Delete a custom level: off the list and the disc; its files go to 'Deleted
+        levels' in the workspace (not into the trash of the mod)."""
+        import shutil
+        import time
+        cl = [c for c in self._p.custom_levels() if c['folder'] != code]
+        if len(cl) == len(self._p.custom_levels()):
+            return {'error': f'{code} is not a custom level'}
+        src = os.path.join(self._p.mods, code)
+        kept = None
+        if os.path.isdir(src):
+            dst_dir = os.path.join(self._p.root, 'Deleted levels')
+            os.makedirs(dst_dir, exist_ok=True)
+            kept = os.path.join(dst_dir, f'{code} {time.strftime("%Y-%m-%d %H-%M-%S")}')
+            shutil.move(src, kept)
+        self._p.set_custom_levels(cl)
+        for key in ('player_stages', 'obj_imports'):
+            d = dict(self._p.settings.get(key) or {})
+            if d.pop(code, None) is not None:
+                self._p.set(key, d)
+        if not cl:                                 # no custom level left: the slot's settings go
+            for key in ('leveldraw', 'objectives'):
+                d = dict(self._p.settings.get(key) or {})
+                if d.pop(MISSION, None) is not None:
+                    self._p.set(key, d)
+        self._arc.clear()
+        self._types_cache = None
+        if hasattr(self, '_edits'):
+            self._edits.clear()
+        st = self.state()
+        st['kept'] = kept
+        return st
+
+    # the older one-mission calls (tests, scripts)
+    @safe
+    def mission_get(self):
+        cl = self._p.custom_levels()
+        return dict(self.custom_level_get(cl[0]['folder']), enabled=True) if cl else {'enabled': False}
+
+    @safe
+    def mission_set(self, enabled=None, texts=None):
+        cl = self._p.custom_levels()
+        if enabled and not cl:
+            self.custom_level_add('')
+            r = self.mission_get()
+            r['made_blank'] = True
+            return r
+        if enabled is False:
+            for c in cl:
+                self.custom_level_delete(c['folder'])
+            return {'enabled': False}
+        if texts and cl:
+            self.custom_level_set(cl[0]['folder'], texts)
+        return self.mission_get()
 
     def _blank_mission(self):
         """OBJECTS.TXT of a blank mission on the Key West 1 level: the start, then along
@@ -1039,7 +1166,10 @@ class Api(MediaMixin):
         from . import levelmods as M
         is_env = lambda q: M.ENV_PATH in (q.path or '').replace(chr(92), '/')    # noqa: E731
         changed = False
-        for src, dst in (('KW1/KW1.PCK', f'{MISSION}/{MISSION}.PCK'), ('KW1/MPKW1.PCK', f'{MISSION}/MP{MISSION}.PCK')):
+        pairs = []
+        for c in self._p.custom_codes():
+            pairs += [('KW1/KW1.PCK', f'{c}/{c}.PCK'), ('KW1/MPKW1.PCK', f'{c}/MP{c}.PCK')]
+        for src, dst in pairs:
             sp = [q for q in vkstream.split(self._p.read(src))[0] if is_env(q)]
             pcs, tail = vkstream.split(self._p.read(dst))
             idx = [i for i, q in enumerate(pcs) if is_env(q)]
@@ -1072,7 +1202,7 @@ class Api(MediaMixin):
                 'default': playercar.effective(n, 0)}
 
     @safe
-    def player_car_set(self, code, car, stages=None):
+    def player_car_set(self, code, car, stages=None, _one=False):
         """The level's spy car (0 = the game's choice, 1 = the original G-6155, 2 = the
         type-2 car) and what the player drives in each stage: [start, after the 1st weapons
         van, after the 2nd (and later)], each None (the spy car) or a vehicle type; at most
@@ -1132,6 +1262,11 @@ class Api(MediaMixin):
         self._arc.clear()
         if hasattr(self, '_edits'):
             self._edits.clear()
+        if self._p.is_custom(code) and not _one:  # the other custom levels share level 0's choice
+            for other in self._p.custom_codes():
+                if other != code:
+                    o = self.player_car_set(other, car, stages, _one=True)
+                    copied += [f'{other}: {c}' for c in (o.get('copied') or [])]
         r = self.player_car_get(code)
         r['copied'] = copied
         r['modded'] = self._p.modded_files()
@@ -1452,7 +1587,13 @@ class Api(MediaMixin):
                 'textures': imgs, 'alpha': alpha, 'path': path, 'modded': self._p.is_modded(path),
                 'surfaces': {str(k): v for k, v in leveledit.SURFACES.items()},
                 'undo': len(e.undo), 'redo': len(e.redo),
-                'size': len(d), 'orig_size': self._p.iso().get(path).size}
+                'size': len(d), 'orig_size': self._orig_size(path)}
+
+    def _orig_size(self, path):
+        """The disc file's size; the 15th mission's files are not on the disc: the size of
+        the Key West 1 file they start from."""
+        ent = self._p.iso().get(path) or self._p.iso().get(self._p._mission_base(path) or path)
+        return ent.size if ent else len(self._p.read(path, original=True))
 
     @safe
     def world_edit(self, code, mp, op, args):
@@ -1619,7 +1760,7 @@ class Api(MediaMixin):
         # sky dome: the vkModel inside the level's world archive (none when "No sky" is picked)
         try:
             from . import levelmods as _lm
-            no_sky = _lm.sky_get(self._p.read(ELF), 'KW1' if code == MISSION else code) == ''
+            no_sky = _lm.sky_get(self._p.read(ELF), 'KW1' if self._p.is_custom(code) else code) == ''
         except Exception:      # noqa: BLE001
             no_sky = False
         for ob in ([] if no_sky else vk.objects(ld)):

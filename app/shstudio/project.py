@@ -29,6 +29,13 @@ MISSION_FILES = {  # file in TEST -> Key West 1's
     'PFX.TXT': 'PFX.TXT', 'MPOBJS.TXT': 'MPOBJS.TXT', 'MPNPC.TXT': 'MPNPC.TXT', 'MPPFX.TXT': 'MPPFX.TXT',
 }
 MISSION_NAME = 'New mission (15th)'
+# More custom levels share the slot (newslot.py: L1/R1 on card 15 picks one). Each lives in
+# its own folder whose four letters are also its file stem: TEST (TEST.PCK...), T001
+# (T001.PCK, MPT001.PCK, T001.AI...), T002... Their list is the settings' 'custom_levels'.
+
+
+def custom_folder_ok(code):
+    return code == MISSION or (len(code) == 4 and code[0] == 'T' and code[1:].isdigit())
 
 DEFAULT_ISO = os.path.join(os.path.expanduser('~'), 'Desktop', 'Games', 'PCSX2', 'Games', 'SpyHunter (USA).iso')
 DEFAULT_PCSX2 = os.path.join(os.path.expanduser('~'), 'Desktop', 'Games', 'PCSX2', 'pcsx2-qt.exe')
@@ -90,14 +97,43 @@ class Project:
     def is_modded(self, disc_path):
         return os.path.isfile(self.mod_path(disc_path))
 
+    def custom_levels(self):
+        """The custom levels in card order: [{'folder', 'name', 'title', texts...}]. An
+        older workspace's single 15th mission ('mission15') becomes the first."""
+        cl = self.settings.get('custom_levels')
+        if cl is None:
+            m = dict(self.settings.get('mission15') or {})
+            cl = []
+            if m.pop('enabled', False):
+                cl = [dict(m, folder=MISSION)]
+            self.settings['custom_levels'] = cl
+        return [dict(x) for x in cl if custom_folder_ok(x.get('folder', ''))]
+
+    def set_custom_levels(self, cl):
+        self.set('custom_levels', [dict(x) for x in cl])
+        self.settings.pop('mission15', None)
+        self.save_settings()
+
+    def custom_codes(self):
+        return [x['folder'] for x in self.custom_levels()]
+
+    def is_custom(self, code):
+        return code.upper() in self.custom_codes()
+
     def mission_on(self):
-        return bool((self.settings.get('mission15') or {}).get('enabled'))
+        return bool(self.custom_levels())
+
+    def custom_file_names(self, code):
+        """The files a custom level always has (the TEST names with its own stem)."""
+        return [n.replace(MISSION, code) for n in MISSION_FILES]
 
     def _mission_base(self, disc_path):
-        """Key West 1's file a TEST file starts from (None when it is not one)."""
+        """Key West 1's file a custom level's file starts from (None when it is not one)."""
         folder, _, name = disc_path.replace('\\', '/').upper().rpartition('/')
-        if folder == MISSION and name in MISSION_FILES:
-            return f'{MISSION_BASE}/{MISSION_FILES[name]}'
+        if custom_folder_ok(folder):
+            name = name.replace(folder, MISSION) if folder != MISSION else name
+            if name in MISSION_FILES:
+                return f'{MISSION_BASE}/{MISSION_FILES[name]}'
         return None
 
     def read(self, disc_path, original=False):
@@ -175,9 +211,10 @@ class Project:
 
     def list_dir(self, folder):
         pre = folder.upper().rstrip('/') + '/'
-        if pre == MISSION + '/':
-            names = set(MISSION_FILES) if self.mission_on() else set()
-            mdir = os.path.join(self.mods, MISSION)
+        if custom_folder_ok(pre[:-1]):
+            code = pre[:-1]
+            names = set(self.custom_file_names(code)) if self.is_custom(code) else set()
+            mdir = os.path.join(self.mods, code)
             if os.path.isdir(mdir):
                 names |= {n for n in os.listdir(mdir) if os.path.isfile(os.path.join(mdir, n)) and not n.endswith('.tmp')}
             return sorted(names)
@@ -213,29 +250,32 @@ class Project:
         for e in self.iso().files():
             if e.path.upper().endswith('.PCK') or e.path.upper().endswith('.JNK'):
                 out.append(e.path)
-        if self.mission_on():                    # the 15th mission's archives
-            out += [f'{MISSION}/{n}' for n in MISSION_FILES if n.endswith('.PCK')]
+        for code in self.custom_codes():         # the custom levels' archives
+            out += [f'{code}/{n}' for n in self.custom_file_names(code) if n.endswith('.PCK')]
         return sorted(out)
 
     def build(self, progress=None):
         repl = {}
+        customs = self.custom_codes()
         for rel in self.modded_files():
-            if rel.upper().startswith(MISSION + '/') and not self.mission_on():
-                continue                          # a switched-off 15th mission stays off the disc
+            top = rel.split('/')[0].upper()
+            if custom_folder_ok(top) and top not in customs:
+                continue                          # a removed custom level stays off the disc
             with open(os.path.join(self.mods, rel), 'rb') as f:
                 repl[rel] = f.read()
         if self.mission_on():
             # the 15th mission: its whole folder (the disc has none) and the program patch
             from . import newslot
-            for name in MISSION_FILES:
-                rel = f'{MISSION}/{name}'
-                if rel not in repl:
-                    repl[rel] = self.read(rel)
-            m = self.settings.get('mission15') or {}
+            for code in customs:
+                for name in self.custom_file_names(code):
+                    rel = f'{code}/{name}'
+                    if rel not in repl:
+                        repl[rel] = self.read(rel)
             elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
             repl['SLUS_200.56'] = newslot.patch(elf, self.read('SLUS_200.56', original=True),
-                                                {k: m.get(k) for k, *_r in newslot.TEXTS if m.get(k) is not None},
-                                                m.get('name'))
+                                                variants=self.custom_levels())
+            if progress and len(customs) > 1:
+                progress(f'Custom levels on card 15 (L1/R1 picks one): {", ".join(customs)}')
             if rel.upper().endswith('.PCK'):
                 # level archives must keep the game's material/texture order (see leveledit.normalize)
                 from . import leveledit

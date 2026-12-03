@@ -460,6 +460,28 @@ def main():
         api.level_revert('KW1', False)
         api._sync_mission_sky()
         assert api._p.read('TEST/TEST.PCK') == api._p.read('KW1/KW1.PCK', original=True)
+        # more custom levels: own folders and stems, card order, shared slot settings, delete
+        _a2 = api.custom_level_add('Second')
+        assert _a2['code'] == 'T001' and [l['code'] for l in api.state()['levels']][-2:] == ['TEST', 'T001']
+        assert 'T001.PCK' in api._p.list_dir('T001') and api._p.read('T001/T001.PCK') == api._p.read('KW1/KW1.PCK', original=True)
+        assert api.level_load('T001')['files']['ai'] == 'T001/T001.AI' and api.ai_lines('T001')['required'] == ['ShTrackNode1']
+        assert api.custom_level_get('T001')['number'] == '16' and api._slot('T001') == 'TEST'
+        api.custom_level_set('T001', {'name1': 'two', 'brief1': 'b'})
+        api.level_draw_set('T001', 2.0, None)
+        assert api._draw_of('TEST')['dist'] == 2.0
+        _eb = _ns.patch(_e0, _e0, variants=api._p.custom_levels())
+        assert _ns.restore(_eb, _e0) == _e0 and b'\TEST\TEST.PCK' in _eb
+        assert api.custom_level_move('T001', -1)['levels'][0]['code'] == 'T001'
+        _eb2 = _ns.patch(_e0, _e0, variants=api._p.custom_levels())
+        assert b'\T001\T001.PCK' in _eb2 and b'\T001\MPT001.PCK' in _eb2
+        _big = [dict(api._p.custom_levels()[0], folder=f'T{_k:03d}', **{_t: 'X' * 99 for _t in ('brief1', 'brief2', 'brief3', 'brief4', 'brief5')}) for _k in range(1, 30)]
+        try:
+            api._custom_check(_big); raise AssertionError('too many levels fit')
+        except ValueError:
+            pass
+        _d = api.custom_level_delete('T001')
+        assert _d['kept'] and os.path.isdir(_d['kept']) and [l['code'] for l in _d['levels']][-1] == 'TEST'
+        api.level_draw_set('TEST', 1, 0)
         api.mission_set(False)
         assert [l['code'] for l in api.state()['levels']][-1] == 'MID'
         _g = api.ai_lines('PG1')
