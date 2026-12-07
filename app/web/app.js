@@ -1677,6 +1677,54 @@ async function boot() {
   else if (sp && document.getElementById('page-' + sp)) setTimeout(() => showPage(sp), 800);
 }
 window.addEventListener('error', e => { try { API && API.log(`${e.message} @ ${e.filename}:${e.lineno}`); } catch (_) {} });
+
+/* Home > Check for updates (updater.py, like the RDR Modding Studio's): the newest GitHub
+   release against this app's version; on Yes the app downloads it, closes, puts the new
+   version in place and opens again. The workspace (mods, settings) is kept. */
+document.addEventListener('click', async e => {
+  const btn = e.target.closest && e.target.closest('#btnCheckUpdate');
+  if (!btn) return;
+  const note = $('#updateNote');
+  if (!API || !API.check_update) { note.textContent = 'Updating needs the Satcom app.'; return; }
+  btn.disabled = true;
+  note.textContent = 'Looking on GitHub…';
+  let r;
+  try { r = await API.check_update(); } catch (err) { r = { ok: false, error: String(err) }; }
+  btn.disabled = false;
+  if (!r || !r.ok) { note.textContent = (r && r.error) || 'GitHub could not be reached.'; return; }
+  if (!r.newer) { note.textContent = `You have the newest version (${r.current}).`; return; }
+  if (!r.has_download) { note.textContent = `Version ${r.latest} is out (you have ${r.current}), but it has no download yet.`; return; }
+  note.textContent = `Version ${r.latest} is out - you have ${r.current}.`;
+  const notes = (r.notes || '').split('\n').filter(l => l.trim()).slice(0, 12).join('\n');
+  if (!r.can_update) {
+    if (confirm(`Satcom ${r.latest} is out. You have ${r.current}.\n\n${notes ? notes + '\n\n' : ''}${r.why_not}\n\nOpen the download page?`)) API.open_release_page(r.url);
+    return;
+  }
+  const mb = r.size ? ` (${(r.size / 1048576).toFixed(0)} MB)` : '';
+  const unsaved = (typeof LV !== 'undefined' && LV.dirty) ? '\n\nThe level you have open has unsaved changes: save it first, or they are lost.' : '';
+  if (!confirm(`Satcom ${r.latest} is out. You have ${r.current}.\n\n${notes ? notes + '\n\n' : ''}`
+      + `Update now${mb}? Satcom downloads it, closes, puts the new version in place and opens again. `
+      + `Your mods and settings are kept.${unsaved}`)) return;
+  btn.disabled = true;
+  note.textContent = 'Downloading…';
+  const poll = setInterval(async () => {
+    try {
+      const p = await API.update_progress();
+      if (p.stage === 'download' && p.total) note.textContent = `Downloading… ${Math.round(100 * p.done / p.total)}%`;
+      else if (p.stage === 'unpack') note.textContent = 'Unpacking…';
+      else if (p.stage === 'restart') note.textContent = 'Closing to update - Satcom opens again in a moment.';
+    } catch (_) { /* closing */ }
+  }, 400);
+  let a;
+  try { a = await API.apply_update(); } catch (err) { a = { ok: false, error: String(err) }; }
+  if (!a || !a.ok) {
+    clearInterval(poll);
+    btn.disabled = false;
+    note.textContent = (a && a.error) || 'The update failed. Nothing was changed.';
+    return;
+  }
+  note.textContent = `Closing to update to ${a.version} - Satcom opens again in a moment.`;
+});
 window.addEventListener('unhandledrejection', e => { try { API && API.log('promise: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason)); } catch (_) {} });
 // Start once the Python bridge is there. On Windows 'pywebviewready' fires after this
 // script has run; on Linux (WebKitGTK / Qt) it can fire BEFORE, and then the listener

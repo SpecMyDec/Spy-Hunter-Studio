@@ -13,6 +13,7 @@ import numpy as np
 
 from . import leveledit, models, objtxt, pgcode, tables, texture, track, typemodels, vk, water, world
 from .api_media import MediaMixin
+from .updater import UpdateMixin
 from .project import LEVELS, MISSION, MISSION_NAME, Project
 
 ELF = 'SLUS_200.56'
@@ -32,7 +33,7 @@ def safe(fn):
     return wrap
 
 
-class Api(MediaMixin):
+class Api(MediaMixin, UpdateMixin):
     def __init__(self, root):
         self._p = Project(root)
         self._win = None
