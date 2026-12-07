@@ -19,8 +19,10 @@ def _levels_size(w, h, bpp, n):
     return tot, sizes
 
 
-def parse(d, ob):
-    """Parse a top-level vkDMATexture object. Returns Texture or raises ValueError."""
+def parse(d, ob, end=None):
+    """Parse a top-level vkDMATexture object. Returns Texture or raises ValueError.
+    end: where its pixels end, when known (a lone texture with no trailing path: guessing
+    the trailer there can take the last pixel bytes for one)."""
     p = ob.data_off
     b = d
     t = Texture()
@@ -31,7 +33,8 @@ def parse(d, ob):
     if t.psm not in BPP:
         raise ValueError(f'unknown psm {t.psm:#x}')
     paletted = t.psm in (0x13, 0x14)
-    end = vk.trailer_start(d, ob)
+    if end is None:
+        end = vk.trailer_start(d, ob)
     # locate the clut / level block: scan for u16 1 [u16 1 clutpsm clutsize] u8 nlev
     ncol = 256 if t.psm == 0x13 else 16
     found = None

@@ -181,7 +181,7 @@ def _clone_texture(pieces, template, new_name, img, level_folder):
     # encode the image into the copy (same size and format as the template)
     tmp = vkstream.join([q], None)
     ob = next(o for o in vk.objects(tmp) if o.cls == 'vkDMATexture')
-    t = texture.parse(tmp, ob)
+    t = texture.parse(tmp, ob, end=len(tmp))      # no trailer here: the pixels run to the end
     tmp = texture.apply_patches(tmp, texture.encode(tmp, t, img))
     q.body = tmp
     return q

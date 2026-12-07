@@ -522,6 +522,13 @@ def main():
         open(os.path.join(_td, 'm.obj'), 'w').write('mtllib m.mtl\nv 0 0 0\nv 1 0 0\nv 0 1 0\nusemtl Grass.001\nf 1 2 3\n')
         _o, _m, _imgs, _miss = _ol.read_files(os.path.join(_td, "m.obj"))
         assert 'grass.png' in _imgs and not _miss
+        # Reimport: a texture an earlier import made is the template, and its last pixel
+        # bytes look like a short trailer (u32 5, 4 bytes, NUL): it must still clone
+        _tp = _ol._templates(api._p.read('PG1/PG1.PCK', original=True))[(64, 64)]
+        _black = __import__("PIL.Image").Image.new('RGBA', (64, 64), (0, 0, 0, 255))
+        _q = _ol._clone_texture([], _tp, '../textures/obj_a.rgb', _black, 'PG1')
+        _q.body = _q.body[:-9] + bytes([5, 0, 0, 0, 7, 0, 0, 0, 0])
+        _ol._clone_texture([], _q, '../textures/obj_b.rgb', _black, 'PG1')
         # movies: a shipped PSS remuxed from its own streams keeps its pictures, sound and
         # the 16 KB pack layout; with ffmpeg, a generated clip encodes to a playable PSS
         from shstudio import pss as _pss
