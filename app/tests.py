@@ -647,6 +647,17 @@ def main():
             o = hitpoints.v2o(_e, _up._word(_e, _up.LEVELS[c][0]))
             return _e[o:_e.index(b'\0', o)].decode()
         assert _cap('PG1') == 'BIGGER GUNS' and _cap('VE2') == 'TURBO RECHARGE X 2' and _cap('KW2') == 'RAIL GUN'
+        # HUD scale / rotate (hud.slots_for + hud2d): a turned pod gives strips + the bigger
+        # HUD packets; a scale-only piece does not; widescreen alone uses the same hooks
+        from shstudio import hud2d as _h2
+        assert _hud.slots_for({'health': [5, 0]}) == {}
+        _sl = _hud.slots_for({'left': [0, 0, 1, 1, 15], 'speed': [0, 0, 1.5, 1.5, 0]})
+        assert _sl['lpod'][8] == 1 and _sl['health'][8] == 1 and _sl['speed'][8] == 0 and _sl['speed'][6] == 1.5
+        _e = _ws.patch(_orig0, _orig0, '', _sl)
+        assert _h2._word(_e, 0x2c6d7c) == _h2._j(3, _h2.build(1.0, _sl)[1].labels['ALLOC'])
+        assert _ws._word(_e, _ws.PAR_SITE) == _ws.PAR_ORIG
+        _e = _ws.patch(_orig0, _orig0, '21:9', _hud.slots_for({'speed': [0, 0, 1.2, 1.2, 0]}))
+        assert _h2._word(_e, 0x2c6d7c) == 0x0c0a0cd2 and _ws._word(_e, 0x2c6fa4) >> 26 == 2
         # HUD layout: stock = untouched program; offsets land in the right words
         from shstudio import hud as _hud
         _orig = api._p.read('SLUS_200.56', original=True)

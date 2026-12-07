@@ -358,8 +358,9 @@ class Project:
             # HUD layout (hud.py) and the screen shape (widescreen.py), into the built disc only
             orig = self.read('SLUS_200.56', original=True)
             elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
-            elf = hud.patch(elf, orig, lay, widescreen.squeeze(aspect))
-            repl['SLUS_200.56'] = widescreen.patch(elf, orig, aspect)
+            sq = widescreen.squeeze(aspect)
+            elf = hud.patch(elf, orig, lay, sq)
+            repl['SLUS_200.56'] = widescreen.patch(elf, orig, aspect, hud.slots_for(lay, sq))
             if progress and lay:
                 progress(f'HUD layout: {", ".join(sorted(lay))} moved')
             if progress and aspect:

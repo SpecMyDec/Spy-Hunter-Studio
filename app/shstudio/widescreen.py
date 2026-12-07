@@ -266,38 +266,28 @@ def _j(op, target):
     return (op << 26) | ((target >> 2) & 0x3ffffff)
 
 
-def patch(elf, orig, aspect, hud_squeeze=True):
-    """elf with the aspect applied ('' / None = the game's 4:3: elf unchanged)."""
-    if aspect not in ASPECTS:
+def patch(elf, orig, aspect, slots=None):
+    """elf with the aspect ('' / None = the game's 4:3) and the HUD pieces' scale / rotate
+    (slots: hud.slots_for); unchanged when neither is set. The 2D hooks (hud2d.py) are
+    shared by both."""
+    from . import hud2d
+    wide = aspect in ASPECTS
+    if not wide and not slots:
         return elf
-    check(orig)
     b = bytearray(elf)
-    _put(b, PAR_SITE, par_word(aspect))
-    if not hud_squeeze:
-        return bytes(b)
-    s = squeeze(aspect)
-    code, L = _cave(s)
-    o = hitpoints.v2o(b, CAVE)
-    b[o:o + len(code)] = code
-    _put(b, SPRITE_SITE, _j(3, L['WS_SPRITE']))
-    _put(b, SPRITE_SITE + 4, ORIG[SPRITE_SITE])          # lw v0,0x20(s2) in the delay slot
-    _put(b, FAN_SITE, _j(3, L['WS_FAN']))
-    _put(b, FAN_SITE + 4, 0)
-    _put(b, TEXT_SITE, _j(2, L['WS_TEXT']))
-    _put(b, TEXT_SITE + 4, 0)
-    _put(b, HUDDRAW_SITE, _j(2, L['WS_HUDDRAW']))
-    _put(b, HUDDRAW_SITE + 4, 0)
-    for va in MSG_SITES:
-        _put(b, va, _j(3, L['WS_MSG']))
-    for va in DIAL_SITES:
-        _put(b, va, _j(3, L['WS_DIAL']))
-    # the mirror's 3D viewport: left/right = (e0 + 25 + K) * s/640, K = 320 (1 - s) / s
-    K = round(320 * (1 - s) / s)
-    sv = _f32(s / 640)
-    lo = sv & 0xffff
-    hi = sv >> 16                            # lui + ori (unsigned): no carry
-    _put(b, 0x1357c0, (MIRROR[0x1357c0] & 0xffff0000) | ((25 + K) & 0xffff))
-    _put(b, 0x1357e4, (MIRROR[0x1357e4] & 0xffff0000) | ((K - 25) & 0xffff))
-    _put(b, 0x1357cc, 0x3c010000 | hi)
-    _put(b, 0x1357d0, 0x34210000 | lo)
+    if wide:
+        check(orig)
+        _put(b, PAR_SITE, par_word(aspect))
+    s = squeeze(aspect) if wide else 1.0
+    b = bytearray(hud2d.apply(bytes(b), orig, s, slots))
+    if wide:
+        # the mirror's 3D viewport: left/right = (e0 + 25 + K) * s/640, K = 320 (1 - s) / s
+        K = round(320 * (1 - s) / s)
+        sv = _f32(s / 640)
+        lo = sv & 0xffff
+        hi = sv >> 16                        # lui + ori (unsigned): no carry
+        _put(b, 0x1357c0, (MIRROR[0x1357c0] & 0xffff0000) | ((25 + K) & 0xffff))
+        _put(b, 0x1357e4, (MIRROR[0x1357e4] & 0xffff0000) | ((K - 25) & 0xffff))
+        _put(b, 0x1357cc, 0x3c010000 | hi)
+        _put(b, 0x1357d0, 0x34210000 | lo)
     return bytes(b)

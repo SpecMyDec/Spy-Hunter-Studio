@@ -888,6 +888,8 @@ class Api(MediaMixin, UpdateMixin):
                 'pieces': [{'key': p['key'], 'label': p['label'], 'pod': p['pod']} for p in hud.PIECES],
                 'preview': [list(x) for x in hud.PREVIEW], 'text': [list(x) for x in hud.PREVIEW_TEXT],
                 'anchor': hud.ANCHOR, 'bar': hud.BAR, 'screen': hud.SCREEN, 'limit': hud.LIMIT,
+                'pod_pivot': hud.POD_PIVOT, 'bar_pivot': hud.BAR_PIVOT, 'scale_range': [hud.SCALE_MIN, hud.SCALE_MAX],
+                'centres': {p['key']: hud.piece_centre(p['key']) for p in hud.PIECES if p['pod']},
                 'pictures': self._hud_pictures()}
 
     @safe

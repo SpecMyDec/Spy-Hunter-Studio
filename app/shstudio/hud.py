@@ -139,19 +139,111 @@ GROUPS = ['left', 'right', 'mirror']        # moved through the anchor block
 KEYS = GROUPS + [p['key'] for p in PIECES]
 
 
+SCALE_MIN, SCALE_MAX = 0.25, 4.0
+
+
 def normalize(d):
-    """{key: [dx, dy]} without zero offsets; raises ValueError on bad keys/values."""
+    """{key: [dx, dy] or [dx, dy, sx, sy, rot]} without defaults; raises ValueError on bad
+    keys/values. sx/sy = scale (0.25-4), rot = degrees clockwise (-180..180); the mirror
+    can only move (its 3D picture is a fixed rectangle)."""
     out = {}
     for k, v in (d or {}).items():
         if k not in KEYS:
             raise ValueError(f'unknown HUD piece {k}')
         dx, dy = (int(round(float(v[0]))), int(round(float(v[1]))))
         dx, dy = max(-LIMIT, min(LIMIT, dx)), max(-LIMIT, min(LIMIT, dy))
+        sx = sy = 1.0
+        rot = 0.0
+        if len(v) >= 5 and k != 'mirror':
+            sx = max(SCALE_MIN, min(SCALE_MAX, round(float(v[2]), 3)))
+            sy = max(SCALE_MIN, min(SCALE_MAX, round(float(v[3]), 3)))
+            rot = round(((float(v[4]) + 180) % 360) - 180, 1)
         if k == 'mirror':
             dx = lui_float(STOCK['MX'] + dx) - STOCK['MX']
             dy = max(dy, STOCK['MH'] + 10 - STOCK['MY'])   # stays below its hidden place
-        if dx or dy:
+        if sx != 1 or sy != 1 or rot:
+            out[k] = [dx, dy, sx, sy, rot]
+        elif dx or dy:
             out[k] = [dx, dy]
+    return out
+
+
+def _xf(v):
+    return (v[2], v[3], v[4]) if len(v) >= 5 else (1.0, 1.0, 0.0)
+
+
+# sizes of the HUD pictures (for the pieces' centres, the pivots of scale / rotate)
+SIZES = {'HUD_skin_top.rgba': (256, 128), 'HUD_skin_bottom.rgba': (256, 32), 'HUD_damage_back.rgba': (128, 128),
+         'HUD_time_spd_back.rgba': (128, 64), 'weapon_20.rgba': (128, 128), 'HUD_time.rgba': (32, 16),
+         'HUD_car.rgba': (32, 64), 'weapon_ammo_smoke.rgba': (64, 64), 'HUD_turbo_back.rgba': (128, 128),
+         'HUD_spd.rgba': (32, 16), 'speed_back_arrow.rgba': (32, 32), 'weapon_ammo_9mm.rgba': (64, 64),
+         'HUD_rearview_back.rgba': (256, 128), 'HUD_rearview_skin.rgba': (256, 128)}
+POD_PIVOT = (128, 80)                      # centre of a pod's frame, from its anchor
+BAR_PIVOT = {'message': (314, 395), 'wrongway': (314, 365)}
+
+
+def piece_centre(key):
+    """Centre of a pod piece's pictures, relative to its pod's anchor (stock layout)."""
+    xs, ys = [], []
+    for _pod, piece, name, x, y, _f in PREVIEW:
+        if piece == key:
+            w, h = SIZES[name]
+            xs += [x, x + w]
+            ys += [y, y + h]
+    return ((min(xs) + max(xs)) / 2, (min(ys) + max(ys)) / 2)
+
+
+def _m(p, sx, sy, rot):
+    """2x3 affine: scale then rotate (clockwise on screen, y down) about point p."""
+    import math
+    c, s_ = math.cos(math.radians(rot)), math.sin(math.radians(rot))
+    a, b_, d, e = c * sx, -s_ * sy, s_ * sx, c * sy
+    return (a, b_, p[0] - a * p[0] - b_ * p[1], d, e, p[1] - d * p[0] - e * p[1])
+
+
+def _mul(m, n):
+    """m after n."""
+    a, b_, c, d, e, f = m
+    A, B, C, D, E, F = n
+    return (a * A + b_ * D, a * B + b_ * E, a * C + b_ * F + c, d * A + e * D, d * B + e * E, d * C + e * F + f)
+
+
+def slots_for(layout, squeeze=1.0):
+    """The 2D patch's per-slot transforms (hud2d.SLOTS) for the scaled / rotated pieces, in
+    the raw 640-space the game draws in (pods already at their squeezed places): {slot:
+    (a, b, c, d, e, f, text sx, text sy, strip)}; {} when nothing is scaled or rotated."""
+    lay = normalize(layout)
+    if not any(len(v) >= 5 for v in lay.values()):
+        return {}
+    raw = _squeezed(lay, squeeze) if squeeze < 1 else lay
+    z = [0, 0]
+    anchor = {'left': (STOCK['LX'] + raw.get('left', z)[0], STOCK['LY'] + raw.get('left', z)[1]),
+              'right': (STOCK['RX'] + raw.get('right', z)[0], STOCK['RY'] + raw.get('right', z)[1])}
+    pod_m, pod_s, pod_r = {}, {}, {}
+    for pod in ('left', 'right'):
+        sx, sy, rot = _xf(lay.get(pod, z))
+        pv = (anchor[pod][0] + POD_PIVOT[0], anchor[pod][1] + POD_PIVOT[1])
+        pod_m[pod], pod_s[pod], pod_r[pod] = _m(pv, sx, sy, rot), (sx, sy), rot
+    out = {}
+
+    def put(slot, m, ts, rot):
+        if m != (1, 0, 0, 0, 1, 0) or ts != (1, 1):
+            out[slot] = tuple(m) + (abs(ts[0]), abs(ts[1]), 1 if abs(rot) > 0.05 else 0)
+    put('lpod', pod_m['left'], pod_s['left'], pod_r['left'])
+    put('rpod', pod_m['right'], pod_s['right'], pod_r['right'])
+    for p in PIECES:
+        k = p['key']
+        sx, sy, rot = _xf(lay.get(k, z))
+        d = raw.get(k, z)
+        if p['pod']:
+            cx, cy = piece_centre(k)
+            pv = (anchor[p['pod']][0] + cx + d[0], anchor[p['pod']][1] + cy + d[1])
+            m = _mul(pod_m[p['pod']], _m(pv, sx, sy, rot))
+            ts = (pod_s[p['pod']][0] * sx, pod_s[p['pod']][1] * sy)
+            put(k, m, ts, rot + pod_r[p['pod']])
+        else:
+            pv = (BAR_PIVOT[k][0] + d[0], BAR_PIVOT[k][1] + d[1])
+            put(k, _m(pv, sx, sy, rot), (sx, sy), rot)
     return out
 
 
