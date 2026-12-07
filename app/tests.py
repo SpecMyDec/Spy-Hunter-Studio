@@ -470,10 +470,10 @@ def main():
         api.level_draw_set('T001', 2.0, None)
         assert api._draw_of('TEST')['dist'] == 2.0
         _eb = _ns.patch(_e0, _e0, variants=api._p.custom_levels())
-        assert _ns.restore(_eb, _e0) == _e0 and b'\TEST\TEST.PCK' in _eb
+        assert _ns.restore(_eb, _e0) == _e0 and rb'\TEST\TEST.PCK' in _eb
         assert api.custom_level_move('T001', -1)['levels'][0]['code'] == 'T001'
         _eb2 = _ns.patch(_e0, _e0, variants=api._p.custom_levels())
-        assert b'\T001\T001.PCK' in _eb2 and b'\T001\MPT001.PCK' in _eb2
+        assert rb'\T001\T001.PCK' in _eb2 and rb'\T001\MPT001.PCK' in _eb2
         _big = [dict(api._p.custom_levels()[0], folder=f'T{_k:03d}', **{_t: 'X' * 99 for _t in ('brief1', 'brief2', 'brief3', 'brief4', 'brief5')}) for _k in range(1, 30)]
         try:
             api._custom_check(_big); raise AssertionError('too many levels fit')
@@ -611,7 +611,26 @@ def main():
         assert api.objectives_set('KW1', [{'key': 'control_towers', 'order': 1}, {'key': 'scuds', 'order': 2, 'id': 25}])['warnings']
         assert not api.objectives_set('KW1', _ob.default_rows('KW1'))['customized']
         assert api.objectives_set('KW1', [{'key': 'custom_destroy', 'order': k} for k in range(9)]).get('error')
+        # a level's own objective renamed: the game's list with one new name is customized
+        _ren = [dict(x, text='take the towers') if x['key'] == 'control_towers' else x for x in _ob.default_rows('KW1')]
+        _r = api.objectives_set('KW1', _ren)
+        assert _r['customized'] and next(x for x in _r['rows'] if x['key'] == 'control_towers')['my_text'] == 'TAKE THE TOWERS'
+        assert _ob._records('KW1', _ob.normalize('KW1', _ren), None)['texts'][0] == ('str', 'TAKE THE TOWERS')
         api.objectives_set('KW1', None)
+        # HUD layout: stock = untouched program; offsets land in the right words
+        from shstudio import hud as _hud
+        _orig = api._p.read('SLUS_200.56', original=True)
+        _hud.check(_orig)
+        assert _hud.patch(_orig, _orig, {}) is _orig
+        _e = _hud.patch(_orig, _orig, {'left': [0, 250], 'speed': [-30, 20], 'mirror': [301, 0]})
+        _w = lambda b, va: _hud._word(b, va)
+        assert _hud._imm(_w(_e, 0x139a1c)) == 104 - 30 and _hud._imm(_w(_e, 0x13842c)) == 104 - 30   # both copies
+        assert _hud._imm(_w(_e, 0x137920)) == 383 - 20                                             # text y goes up
+        assert _hud.normalize({'mirror': [301, 0]})['mirror'][0] == _hud.lui_float(501) - 200
+        _same = _hud.block_words(**{k: v for k, v in _hud.STOCK.items()})
+        assert len(_same) == _hud.BLOCK_WORDS
+        assert api.hud_set({'turbo': [5, 5]})['layout'] == {'turbo': [5, 5]}
+        assert api.hud_get()['pictures'] and api.hud_set(None)['layout'] == {}
         # draw distance / sky turn per level: the patch builds, alone and with the debug mod
         # (which then only toggles); nothing set = no change
         from shstudio import leveldraw as _ld, debugmod as _dm

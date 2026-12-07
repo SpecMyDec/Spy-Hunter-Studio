@@ -673,6 +673,61 @@ class Api(MediaMixin):
         self._p.set('leveldraw', leveldraw.normalize(allv))
         return {'ok': True, 'draw': self._draw_of(code)}
 
+    # ------------------------------------------------------------ HUD layout (hud.py)
+    def _hud_pictures(self):
+        """{texture name: PNG data URL} of the HUD sprites, from Proving Grounds 1's archive
+        (as modded). The console sprites' textures sit inside their sprite objects, which
+        the Textures page does not list, so they are found by name here."""
+        import bisect
+        import struct
+        from . import hud
+        names = {n for _p, _k, n, _x, _y, _f in hud.PREVIEW}
+        d = self._p.read('PG1/PG1.PCK')
+        key = (len(d), hash(d))
+        if getattr(self, '_hud_pics', (None,))[0] == key:
+            return self._hud_pics[1]
+        out = {}
+        for t in texture.textures(d)[0]:
+            n = t.name.replace('\\', '/').split('/')[-1]
+            if n in names and n not in out:
+                out[n] = self._png(texture.to_image(d, t))
+        mag = [m.start() for m in re.finditer(re.escape(vk.MAGIC), d)]
+        for m in re.finditer(rb'vkDMATexture\x00[\x00-\xff]\x00\x00\x03\x00\x00\x00\x00', d):
+            p = m.end()
+            ln = struct.unpack_from('<I', d, p)[0]
+            n = d[p + 4:p + 3 + ln].decode('latin1', 'replace')
+            if n not in names or n in out:
+                continue
+            ob = vk.Obj()
+            ob.name, ob.cls, ob.data_off, ob.start = n, 'vkDMATexture', p + 4 + ln, m.start()
+            k = bisect.bisect_right(mag, m.start())
+            ob.end = mag[k] if k < len(mag) else len(d)
+            try:
+                out[n] = self._png(texture.to_image(d, texture.parse(d, ob)))
+            except (ValueError, struct.error):
+                pass
+        self._hud_pics = (key, out)
+        return out
+
+    @safe
+    def hud_get(self):
+        from . import hud
+        return {'layout': hud.normalize(self._p.settings.get('hud') or {}),
+                'pieces': [{'key': p['key'], 'label': p['label'], 'pod': p['pod']} for p in hud.PIECES],
+                'preview': [list(x) for x in hud.PREVIEW], 'text': [list(x) for x in hud.PREVIEW_TEXT],
+                'anchor': hud.ANCHOR, 'bar': hud.BAR, 'screen': hud.SCREEN, 'limit': hud.LIMIT,
+                'pictures': self._hud_pictures()}
+
+    @safe
+    def hud_set(self, layout=None):
+        """The HUD layout ({piece: [dx, dy]}; None = the game's), patched into the built disc."""
+        from . import hud
+        lay = hud.normalize(layout or {})
+        orig = self._p.read(ELF, original=True)
+        hud.patch(orig, orig, lay)          # checks the sites and the offsets now, not at build time
+        self._p.set('hud', lay)
+        return {'ok': True, 'layout': lay}
+
     # ------------------------------------------------------------ ISO backups (the last 5 builds)
     @safe
     def iso_backups(self):

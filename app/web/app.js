@@ -712,8 +712,8 @@ async function renderObjectives(box, code) {
       let name = el('span', { class: 'small' + (x.enabled ? '' : ' dim'), title: x.note || '' }, x.text,
         x.own ? el('span', { class: 'badge', style: 'margin-left:6px' }, 'own') : null,
         !x.generic ? el('span', { class: 'badge', style: 'margin-left:6px', title: 'Runs on this level’s own script' }, 'script') : null);
-      if (x.custom_text || (x.enabled && !x.own)) {
-        const t = el('input', { value: x.my_text || (x.custom_text ? x.text : ''), placeholder: x.custom_text ? x.text : 'own text (optional)', maxlength: 60,
+      if (x.custom_text || x.enabled) {
+        const t = el('input', { value: x.my_text || (x.custom_text ? x.text : ''), placeholder: x.custom_text ? x.text : (x.own ? 'new name (empty = the game’s name)' : 'own text (optional)'), maxlength: 60,
           style: 'width:100%', title: 'The text on the briefing and pause screens (English only; empty = the game’s text in every language)' });
         t.onchange = () => { x.my_text = t.value.trim().toUpperCase(); };
         name = el('div', {}, name, x.enabled ? t : null);

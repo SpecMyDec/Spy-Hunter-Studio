@@ -472,7 +472,7 @@ function paintWater(e) {
     if (i < 0 || j < 0 || i >= w.W || j >= w.H) continue;
     if (w.maskArr[j * w.W + i] !== val) { w.maskArr[j * w.W + i] = val; changed = true; }
   }
-  if (changed) { V.waterDirty.add(best.bi); buildWater(); renderWorldTab(); }
+  if (changed) { V.waterDirty.add(best.bi); V.waterSel = best.bi; buildWater(); renderWorldTab(); }
 }
 /* a water body's grid made bigger to hold cells (i0..i1, j0..j1 in its current grid):
    new rows/columns on the low side move the matrix origin back along the local axes.
@@ -492,6 +492,35 @@ function growWater(bi, i0, j0, i1, j1) {
   for (let k = 0; k < 3; k++) M[12 + k] -= (addL * M[k] + addD * M[4 + k]) * cell;
   Object.assign(w, { W, H, m: M, maskArr: m, grown: true });
   return [addL, addD];
+}
+/* the height of each water area: the surface is the area's local z = 0, so its height is
+   the matrix translation z (every shipped area is flat). The whole area moves. */
+function setWaterHeight(bi, z) {
+  const w = V.waterData.bodies[bi];
+  if (!isFinite(z) || Math.abs(z - w.m[14]) < 1e-4) return;
+  waterSnapshot();
+  w.m = w.m.slice(); w.m[14] = z; w.grown = true;   // grown: W, H and the matrix are saved
+  V.waterDirty.add(bi); V.waterSel = bi;
+  buildWater(); renderWorldTab();
+}
+function waterHeights() {
+  const rows = V.waterData.bodies.map((w, bi) => {
+    const inp = el('input', { type: 'number', step: 0.5, value: +w.m[14].toFixed(2), style: 'width:80px',
+      title: 'Height of this water area’s surface (the whole area moves)' });
+    inp.onchange = () => setWaterHeight(bi, parseFloat(inp.value));
+    const nudge = d => el('button', { class: 'small', title: (d > 0 ? 'Raise' : 'Lower') + ' by 1 (Shift+click: 5)', onclick: e => setWaterHeight(bi, w.m[14] + d * (e.shiftKey ? 5 : 1)) }, d > 0 ? '▲' : '▼');
+    const look = el('button', { class: 'small', title: 'Point the camera at this area', onclick: () => {
+      const cell = V.waterData.cell || 16;
+      const M = fromRows([w.m.slice(0, 4), w.m.slice(4, 8), w.m.slice(8, 12), w.m.slice(12, 16)]);
+      const c = new THREE.Vector3(w.W * cell / 2, w.H * cell / 2, 0).applyMatrix4(M);
+      const r = Math.max(w.W, w.H) * cell;
+      V.camera.position.set(c.x - r * 0.4, c.y - r * 0.4, c.z + r * 0.5); V.controls.target.copy(c); V.controls.update();
+      V.waterSel = bi; renderWorldTab();
+    } }, 'Show');
+    return el('div', { class: 'row gap', style: 'align-items:center' + (V.waterSel === bi ? ';font-weight:bold' : '') },
+      el('span', { class: 'small', style: 'min-width:90px' }, `Area ${bi + 1} (${w.W}×${w.H})`), inp, nudge(-1), nudge(1), look);
+  });
+  return el('div', { style: 'margin-top:8px' }, el('div', { class: 'small dim' }, 'Height of each area'), ...rows);
 }
 function waterSnapshot() {
   // one undo step per stroke: every body's cells and which bodies were unsaved
@@ -1698,11 +1727,12 @@ function renderWorldTab() {
       el('p', { class: 'hint' }, n ? `${n} water area${n > 1 ? 's' : ''} (outlined). Click or drag to add water, Alt+drag to remove. Cells are 16 units. Paint just outside an outline (up to ${WATER_GROW_MAX} cells away) and that area grows to take it; the new water is at that area's height.` : 'This level has no water file.'),
       el('div', { class: 'row gap' }, el('span', { class: 'small dim' }, 'Brush'),
         seg([[1, '1'], [3, '3'], [5, '5']], V.brush, v => { V.brush = v; renderWorldTab(); })),
+      n ? waterHeights() : null,
       el('div', { class: 'row gap', style: 'margin-top:8px' },
         el('button', { class: 'primary', disabled: !V.waterDirty.size, onclick: saveWater }, 'Save water'),
         el('button', { disabled: !(V.waterUndo && V.waterUndo.length), onclick: undoWater, title: 'Take back the last stroke (Ctrl+Z)' }, 'Undo'),
         el('button', { disabled: !V.waterDirty.size, onclick: async () => { const w = await call('level_water', LV.data.code, LV.data.mp); V.waterData = w; V.waterDirty.clear(); V.waterUndo = []; buildWater(); renderWorldTab(); }, title: 'Throw away every unsaved stroke' }, 'Discard all')),
-      el('p', { class: 'hint' }, 'Only the water surface is painted: the level still needs a low bed under new water for boats.')));
+      el('p', { class: 'hint' }, 'Only the water surface is painted: the level still needs a low bed under new water for boats. A height moves its whole area.')));
   }
   if (!V.everything) box.append(section('Resize level',
     resizeControls('Makes the whole level bigger or smaller (2 = twice the size) about the start position: road, collision, water, props, every object and the AI driving lines, so spawns stay in their places. Same as Click picks: All, Ctrl+A, Scale everything.')));

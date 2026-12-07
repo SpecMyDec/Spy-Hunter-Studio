@@ -306,6 +306,14 @@ class Project:
                                                   debugmod.dd_on_address() if self.settings.get('debug_mod') else None)
             if progress:
                 progress(f'Draw distance / sky turn for {", ".join(sorted(ld))}')
+        from . import hud
+        lay = hud.normalize(self.settings.get('hud') or {})
+        if lay:
+            # HUD layout (hud.py), into the built disc only
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            repl['SLUS_200.56'] = hud.patch(elf, self.read('SLUS_200.56', original=True), lay)
+            if progress:
+                progress(f'HUD layout: {", ".join(sorted(lay))} moved')
         am = self.audio_mods()
         if am:
             from . import audio
