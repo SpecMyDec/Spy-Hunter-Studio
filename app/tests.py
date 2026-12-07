@@ -617,6 +617,36 @@ def main():
         assert _r['customized'] and next(x for x in _r['rows'] if x['key'] == 'control_towers')['my_text'] == 'TAKE THE TOWERS'
         assert _ob._records('KW1', _ob.normalize('KW1', _ren), None)['texts'][0] == ('str', 'TAKE THE TOWERS')
         api.objectives_set('KW1', None)
+        # targets / SatComs: every target type with a model on the disc can be picked; the
+        # chopper's own texture sequence travels inside its model (no MissingSequence)
+        assert 'IES_chopper_turb' in api._all_types()['Target'] and 'Red_Bouy' not in api._all_types()['Target']
+        _kd, _pd = api._p.read('KW2/KW2D.PCK', original=True), api._p.read('PAN2/PAN2D.PCK', original=True)
+        assert aitypes.import_type(_pd, api._p.read('PAN2/PAN2.PCK', original=True), _kd,
+                                   api._p.read('KW2/KW2.PCK', original=True), 'IES_chopper_gate.vk')[2]
+        assert ('SatCom', 'sat_comm.vk') in api._models_for_blocks([objtxt.Block('SatCom', 0)])
+        # memory estimate (membudget.py) close to the measured levels
+        from shstudio import membudget as _mb
+        _rd = lambda f: api._p.read(f, original=True)
+        _m = _mb.estimate(_rd('GE1/GE1.PCK'), _rd('GE1/GE1D.PCK'), None, tables.parse_npc(api._p.read_text('GE1/NPC.TXT', original=True)))
+        assert abs(_m['used'] - (13_480_076 + 8_665_464)) < 400_000 and _m['state'] == 'ok'
+        assert api.level_memory('PAN2')['budget'] == _mb.BUDGET_32
+        # widescreen: the 1/aspect word, the cave and the hooks; HUD pods out to the edges
+        from shstudio import widescreen as _ws, levelstart as _ls, upgrade as _up, hud as _hud
+        _e = _ws.patch(_orig0 := api._p.read('SLUS_200.56', original=True), _orig0, '16:9')
+        assert _ws._word(_e, _ws.PAR_SITE) == 0x3c013f10 and _ws._word(_e, _ws.HUDDRAW_SITE) >> 26 == 2
+        assert _ws.patch(_orig0, _orig0, '') is _orig0
+        assert _hud._squeezed({}, _ws.squeeze('32:9')) == {'left': [-533, 0], 'right': [533, 0]}
+        # time limits / starting weapons: the table, both hooks
+        _e = _ls.patch(_orig0, _orig0, {'GE1': 100}, {'GE1': [1, 0]})
+        assert struct.unpack_from('<f', _e, hitpoints.v2o(_e, _ls.TAB + 4 * 2))[0] == 100.0
+        assert _ls._word(_e, _ls.TIME_SITE) == _ls._jal(_ls.TIMEHOOK) and _ls._word(_e, _ls.WSEL_SITE) == _ls._jal(_ls.WSEL)
+        assert _e[hitpoints.v2o(_e, _ls.SEL) + 2] == 1
+        # upgrade captions: every table points at its caption (new or the game's)
+        _e = _up.patch(_orig0, _orig0, {'PG1': 'bigger guns'}, {'GE1'})
+        def _cap(c):
+            o = hitpoints.v2o(_e, _up._word(_e, _up.LEVELS[c][0]))
+            return _e[o:_e.index(b'\0', o)].decode()
+        assert _cap('PG1') == 'BIGGER GUNS' and _cap('VE2') == 'TURBO RECHARGE X 2' and _cap('KW2') == 'RAIL GUN'
         # HUD layout: stock = untouched program; offsets land in the right words
         from shstudio import hud as _hud
         _orig = api._p.read('SLUS_200.56', original=True)

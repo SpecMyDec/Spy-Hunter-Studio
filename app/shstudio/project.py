@@ -306,14 +306,64 @@ class Project:
                                                   debugmod.dd_on_address() if self.settings.get('debug_mod') else None)
             if progress:
                 progress(f'Draw distance / sky turn for {", ".join(sorted(ld))}')
-        from . import hud
-        lay = hud.normalize(self.settings.get('hud') or {})
-        if lay:
-            # HUD layout (hud.py), into the built disc only
+        if self.settings.get('ram128'):
+            # 128 MB RAM (PCSX2 'Enable 128MB RAM (Dev Console)'): crt0 puts the stack at
+            # 0x07FE0000 instead of 0x01FE0000, and the engine's own probe then takes it all
+            elf = bytearray(repl.get('SLUS_200.56') or self.read('SLUS_200.56'))
+            o = 0x100038 - 0xff000
+            if elf[o:o + 4] == bytes.fromhex('fe01053c'):
+                elf[o:o + 4] = bytes.fromhex('fe07053c')
+                repl['SLUS_200.56'] = bytes(elf)
+                if progress:
+                    progress('128 MB RAM on: the disc needs PCSX2 with "Enable 128MB RAM (Dev Console)"')
+        from . import levelstart
+        lt, sw = levelstart.normalize(self.settings.get('level_times'), self.settings.get('start_weapons'))
+        if lt or sw:
+            # time limits and starting weapons (levelstart.py), into the built disc only
             elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
-            repl['SLUS_200.56'] = hud.patch(elf, self.read('SLUS_200.56', original=True), lay)
+            repl['SLUS_200.56'] = levelstart.patch(elf, self.read('SLUS_200.56', original=True), lt, sw, self.mission_on())
             if progress:
+                progress('Time limits / starting weapons: ' + ', '.join(sorted(set(lt) | set(sw))))
+        from . import texture, upgrade
+        ut = self.settings.get('upgrade_texts') or {}
+        pics = set()
+        for c in upgrade.ORDER:
+            pth = f'{c}/{c}.PCK'
+            dd = repl.get(pth) or self.read(pth)
+            if upgrade.PIC_NAME.encode() in dd and upgrade.find_texture(dd, upgrade.PIC_NAME):
+                pics.add(c)
+        if self.mission_on():
+            # custom levels share level 0's picture case: when one has its own picture, the
+            # others get the game's (9 mm) under the same name
+            cpaths = [f'{c}/{c}.PCK' for c in customs]
+            have = [p for p in cpaths if upgrade.PIC_NAME.encode() in (repl.get(p) or b'')]
+            if have:
+                pics.add('TEST')
+                from PIL import Image  # noqa: F401
+                for p in cpaths:
+                    dd = repl.get(p)
+                    if dd and p not in have:
+                        t0 = upgrade.find_texture(dd, 'weapon_ammo_9mm.rgba')
+                        if t0 is not None:
+                            repl[p] = upgrade.set_picture(dd, texture.to_image(dd, t0))
+        if ut or pics:
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            repl['SLUS_200.56'] = upgrade.patch(elf, self.read('SLUS_200.56', original=True), ut, pics)
+            if progress:
+                progress('Upgrade screens: ' + ', '.join(sorted(set(ut) | pics)))
+        from . import hud, widescreen
+        lay = hud.normalize(self.settings.get('hud') or {})
+        aspect = self.settings.get('aspect') if self.settings.get('aspect') in widescreen.ASPECTS else None
+        if lay or aspect:
+            # HUD layout (hud.py) and the screen shape (widescreen.py), into the built disc only
+            orig = self.read('SLUS_200.56', original=True)
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            elf = hud.patch(elf, orig, lay, widescreen.squeeze(aspect))
+            repl['SLUS_200.56'] = widescreen.patch(elf, orig, aspect)
+            if progress and lay:
                 progress(f'HUD layout: {", ".join(sorted(lay))} moved')
+            if progress and aspect:
+                progress(f'Screen shape {aspect}: set PCSX2 Aspect Ratio to Stretch')
         am = self.audio_mods()
         if am:
             from . import audio

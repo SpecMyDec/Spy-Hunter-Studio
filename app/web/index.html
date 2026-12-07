@@ -97,6 +97,12 @@
         <b>Left</b> freeze time (traffic, enemies, shots, effects and the mission clock stop; your car and camera keep going) · <b>Right</b> freeze camera (the camera stays, the car drives on) ·
         <b>R3</b> uncapped framerate (no frame limit or vsync wait; toggles when you let go of R3) · <b>hold R3 + Up</b> double draw distance (cull radius, fog, far clip and the sky) - while R3 is held the d-pad does not toggle its own mods. Hold Square to move faster. Each toggle shows what changed at the top right of the screen. A new level starts with the d-pad toggles off.</p>
     </div>
+    <div class="card" style="margin-top:12px">
+      <label class="row gap"><input type="checkbox" id="optRam128"> <b>128 MB RAM</b> &nbsp;<span class="dim small">(goes into the built disc)</span></label>
+      <p class="hint" style="margin:6px 0 8px">Lifts the game's memory limit from about 24 MB to about 120 MB for levels, bots and objects. The disc then <b>only works in PCSX2 with Settings &rsaquo; Advanced &rsaquo; "Enable 128MB RAM (Dev Console)" turned on</b> (it crashes at once without it, and on a real PS2).</p>
+      <label class="row gap"><b>Screen shape</b> <select id="optAspect"><option value="">4:3 (the game's)</option><option value="16:9">16:9 widescreen</option><option value="21:9">21:9 ultrawide</option><option value="32:9">32:9 super ultrawide</option></select></label>
+      <p class="hint" style="margin:6px 0 0" id="optAspectHint">Widens the 3D view to the shape of your screen (more to the sides, nothing cut off); the driving HUD is drawn narrower so it keeps its shape, with its two pods at the screen edges. Menus and movies stay stretched. In PCSX2 set Settings &rsaquo; Graphics &rsaquo; Aspect Ratio to <b>Stretch</b> (for 16:9 you can also pick 16:9).</p>
+    </div>
     <div class="card" style="margin-top:12px" id="bakCard">
       <b>Earlier builds</b> <span class="dim small">(the last 5 modded ISOs are kept in "ISO backups" beside the output; Restore makes one the modded ISO again)</span>
       <div id="bakList" class="small" style="margin-top:6px"></div>
@@ -128,7 +134,7 @@
         <canvas id="map"></canvas>
         <div id="selInfo" class="selbadge none">Nothing selected</div>
         <div id="view3d" hidden></div>
-        <div id="v3status" class="v3status" style="display:none"></div>
+        <div id="v3status" class="v3status" style="display:none"></div><div id="v3mem" class="v3mem" style="display:none"></div>
         <div class="maphelp" id="help3d" hidden>Left-drag orbit · right-drag pan · wheel zoom · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> fly (<kbd>Q</kbd>/<kbd>E</kbd> down/up, <kbd>Shift</kbd> fast) · double-click flies to a spot · <kbd>G</kbd> move <kbd>R</kbd> rotate <kbd>Shift+S</kbd> scale · <kbd>F</kbd> frame · <kbd>Ctrl+Z</kbd> undo (surfaces) · <kbd>Enter</kbd>/<kbd>Esc</kbd> place/cancel</div>
         <div class="maphelp" id="help2d">Drag empty space to pan · wheel to zoom · drag a marker to move it · <kbd>Del</kbd> deletes · <kbd>Ctrl+D</kbd> duplicates · <kbd>F</kbd> frames the selection</div>
         <div class="mapcoords" id="mapCoords"></div>

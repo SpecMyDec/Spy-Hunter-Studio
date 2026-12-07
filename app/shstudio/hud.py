@@ -185,9 +185,31 @@ def check(orig):
                 raise ValueError(f'HUD layout: unexpected word at {va:#x} ({p["key"]})')
 
 
-def patch(elf, orig, layout):
-    """elf with the layout (settings['hud']) applied; elf itself when it is the stock one."""
+SKIN_W = 256                                 # HUD_skin_top.rgba: the pods' frame width
+
+
+def _squeezed(lay, s):
+    """The layout in raw 640-space for a HUD the widescreen patch narrows by s about x = 320
+    (widescreen.py), so it looks on the wide screen as designed on 4:3: the left pod keeps
+    its distance from the left edge and the right pod from the right edge (both narrowed by
+    s, like everything else); offsets within the pods and of the free pieces stay as they
+    are (they are narrowed with the HUD)."""
+    z = [0, 0]
+    out = dict(lay)
+    L, R = lay.get('left', z), lay.get('right', z)
+    lx = STOCK['LX'] + L[0]                              # distance from the left edge (4:3)
+    out['left'] = [round(320 + lx - 320 / s) - STOCK['LX'], L[1]]
+    e = 640 - (STOCK['RX'] + R[0] + SKIN_W)              # right edge's distance from the right edge
+    out['right'] = [round(320 + 320 / s - e - SKIN_W) - STOCK['RX'], R[1]]
+    return out
+
+
+def patch(elf, orig, layout, squeeze=1.0):
+    """elf with the layout (settings['hud']) applied; elf itself when it is the stock one.
+    squeeze < 1: the widescreen HUD (pods moved out to the edges, see _squeezed)."""
     lay = normalize(layout)
+    if squeeze < 1:
+        lay = _squeezed(lay, squeeze)
     if not lay:
         return elf
     check(orig)

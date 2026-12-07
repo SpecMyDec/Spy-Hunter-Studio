@@ -257,6 +257,9 @@ class Api(MediaMixin):
                 from . import aitypes
                 seen.setdefault('AI', set()).update(t for t in aitypes.bot_types(self._p.read('SLUS_200.56'))
                                                    if t not in aitypes.NOT_ON_DISC)
+                # every target type of TARGET.TXT whose model is on the disc (Save copies it in)
+                seen.setdefault('Target', set()).update(t for t in self._target_models()
+                                                       if t not in aitypes.TARGET_NO_MODEL)
             except Exception:      # noqa: BLE001
                 pass
             self._types_cache = {k: sorted(v) for k, v in seen.items()}
@@ -320,7 +323,7 @@ class Api(MediaMixin):
         types = {b.get('Type') for b in newb if b.kind == 'AI' and b.get('Type')}
         types |= {r.get('type') for r in (npc or []) if r.get('type')}
         from . import aitypes
-        imported = self._ensure_ai_types(code, mp, types - aitypes.blocked(code))
+        imported = self._ensure_ai_types(code, mp, types - aitypes.blocked(code), self._models_for_blocks(newb))
         npc_added = self._ensure_npc_rows(code, mp, newb)
         res = {'ok': True, 'changed': changed, 'imported': imported, 'npc_added': npc_added,
                'modded': self._p.modded_files()}
@@ -421,9 +424,25 @@ class Api(MediaMixin):
                 self._p.write(ELF, nd)
         return added
 
-    def _ensure_ai_types(self, code, mp, types):
+    def _target_models(self):
+        from . import typemodels
+        return typemodels.target_models(self._p.read_text('DATA/TARGET.TXT'))
+
+    def _models_for_blocks(self, blocks):
+        """(type, model) of the placed targets and SatComs (models the level must have)."""
+        tm = self._target_models()
+        out = set()
+        for b in blocks:
+            if b.kind == 'Target' and b.get('Type') in tm:
+                out.add((b.get('Type'), tm[b.get('Type')]))
+            elif b.kind == 'SatCom':
+                out.add(('SatCom', 'sat_comm.vk'))
+        return out
+
+    def _ensure_ai_types(self, code, mp, types, models_needed=()):
         """Copy in the vehicles of AI types this level does not ship (from a level that
-        does), so the game can build them. -> [(type, source level)]"""
+        does), so the game can build them; likewise the models of models_needed
+        ((type, model) of targets and SatComs). -> [(type, source level)]"""
         from . import aitypes
         bt = aitypes.bot_types(self._p.read('SLUS_200.56'))
         dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
@@ -470,6 +489,32 @@ class Api(MediaMixin):
                         continue        # e.g. KW2's Sedan (its water mine): try the next level
                     if cop:
                         done.append([t, src])
+                    break
+        # targets and SatComs of types the level does not ship (IES_chopper_gate in Panama
+        # 2, a SatCom in a second-half level: sat_comm.vk is only in the first-half levels'
+        # archives): their model (+ animation, textures, debris models) is copied in too, or
+        # the target is never built / the level crashes
+        for t, model in sorted(set(models_needed or ())):
+            if not model or aitypes.has_type(shipped_d, model):
+                continue
+            for c, _n in LEVELS:
+                found = False
+                for pre in ('', 'MP'):
+                    try:
+                        sd = self._p.read(f'{c}/{pre}{c}D.PCK', original=True)
+                    except FileNotFoundError:
+                        continue
+                    if not aitypes.has_type(sd, model):
+                        continue
+                    try:
+                        nd, nl, cop = aitypes.import_type(nd, nl, sd, self._p.read(f'{c}/{pre}{c}.PCK', original=True), model)
+                    except (aitypes.MissingSequence, KeyError):
+                        continue
+                    if cop:
+                        done.append([t, c + (' 2-player' if pre else '')])
+                    found = True
+                    break
+                if found:
                     break
         # repair: copied models ahead of a model they name (an 18-wheeler copied into PAN2 by
         # 1.11 or older sat in front of PAN2's own boat_piece.vk: no load)
@@ -632,7 +677,7 @@ class Api(MediaMixin):
             dp = self._level_arcs(code)[0][1]
             return {'mission': True, 'shared_with': 'KW1', 'customs': self._p.custom_codes(),
                     'sun': M.sun_get(self._p.read(dp)), 'sun_default': M.sun_get(self._p.read(dp, original=True)),
-                    'texts': self.custom_level_get(code), 'draw': self._draw_of(code)}
+                    'texts': self.custom_level_get(code), 'draw': self._draw_of(code), **self._start_of(code)}
         mi, mo = M.music_get(elf, code), M.music_get(orig, code)
         sky, sky0 = M.sky_get(elf, code), M.sky_get(orig, code)
         dp = self._level_arcs(code)[0][1]
@@ -646,8 +691,43 @@ class Api(MediaMixin):
             'weapons_default': dict(zip([k for k, *_r in M.SLOTS], M.VANILLA[code])),
             'slots': [[k, label, opts] for k, _off, label, opts in M.SLOTS],
             'ammo_default': {k: M.vanilla_ammo(code, k, slots.get(k)) for k in M.AMMO},
-            'draw': self._draw_of(code),
+            'draw': self._draw_of(code), **self._start_of(code),
         }
+
+    def _start_of(self, code):
+        """Time limit and the weapons selected at the start (levelstart.py)."""
+        from . import levelmods as M, levelstart as LS
+        key = self._slot(code)
+        times = self._p.settings.get('level_times') or {}
+        start = (self._p.settings.get('start_weapons') or {}).get(key) or [0, 0]
+        t0 = LS.defaults(self._p.mission_on())[LS.LEVEL_CODES.index(key)]
+        slots = M.weapons_get(self._p.read(ELF), 'KW1' if key == MISSION else code)[0]
+        have_o = [i for i, k in enumerate(('gun', 'missile', 'emp', 'rail')) if slots.get(k, -1) != -1]
+        have_d = [i for i, k in enumerate(('oil', 'smoke', 'flame')) if slots.get(k, -1) != -1]
+        return {'time': times.get(key, t0), 'time_default': t0, 'start': start,
+                'start_offensive': [[i, LS.OFFENSIVE[i]] for i in have_o], 'start_defensive': [[i, LS.DEFENSIVE[i]] for i in have_d],
+                'time_range': [LS.TIME_MIN, LS.TIME_MAX]}
+
+    @safe
+    def level_start_set(self, code, time=None, start=None):
+        """time: seconds (None = the game's); start: [offensive 0-3, defensive 0-2] (None = gun + oil)."""
+        from . import levelstart as LS
+        key = self._slot(code)
+        times = dict(self._p.settings.get('level_times') or {})
+        sw = dict(self._p.settings.get('start_weapons') or {})
+        t0 = LS.defaults(self._p.mission_on())[LS.LEVEL_CODES.index(key)]
+        if time is None or int(round(float(time))) == t0:
+            times.pop(key, None)
+        else:
+            times[key] = time
+        if start is None or not any(start):
+            sw.pop(key, None)
+        else:
+            sw[key] = start
+        times, sw = LS.normalize(times, sw)
+        self._p.set('level_times', times)
+        self._p.set('start_weapons', sw)
+        return {'ok': True, **self._start_of(code)}
 
     def _slot(self, code):
         """Settings key of a level: every custom level shares level 0's ('TEST')."""
@@ -672,6 +752,97 @@ class Api(MediaMixin):
         allv[code] = cur
         self._p.set('leveldraw', leveldraw.normalize(allv))
         return {'ok': True, 'draw': self._draw_of(code)}
+
+    # ------------------------------------------------------------ upgrade screen (upgrade.py)
+    def _upgrade_pck(self, code):
+        return self._level_pck(code, False)
+
+    @safe
+    def upgrade_get(self, code):
+        from . import upgrade as U
+        key = self._slot(code)
+        if key not in U.LEVELS:
+            return {'available': False}
+        texts = self._p.settings.get('upgrade_texts') or {}
+        path = self._upgrade_pck(code)
+        d = self._p.read(path)
+        t = U.find_texture(d, U.PIC_NAME)
+        custom = t is not None
+        if t is None:
+            t = U.find_texture(d, U.LEVELS[key][4])
+        png = self._png(texture.to_image(d, t)) if t is not None else None
+        return {'available': True, 'text': texts.get(key, ''), 'text_default': U.LEVELS[key][1], 'picture': png,
+                'custom_picture': custom, 'max': U.MAX_LEN if key != MISSION else U.NONE_ROOM - 1,
+                'shared': key == MISSION}
+
+    @safe
+    def upgrade_set(self, code, text):
+        from . import upgrade as U
+        key = self._slot(code)
+        texts = dict(self._p.settings.get('upgrade_texts') or {})
+        t = U.clean(text)
+        if not t or t == U.LEVELS[key][1]:
+            texts.pop(key, None)
+        else:
+            texts[key] = t
+        orig = self._p.read(ELF, original=True)
+        U.patch(orig, orig, texts, ())             # checks the pool room now
+        self._p.set('upgrade_texts', texts)
+        return self.upgrade_get(code)
+
+    @safe
+    def upgrade_pic(self, code):
+        import webview
+        from PIL import Image
+        from . import upgrade as U
+        r = self._file_dialog(webview.FileDialog.OPEN, file_types=('Images (*.png;*.jpg;*.jpeg;*.bmp;*.tga)',))
+        if not r:
+            return {'cancelled': True}
+        f = r if isinstance(r, str) else r[0]
+        path = self._upgrade_pck(code)
+        with Image.open(f) as im:
+            nd = U.set_picture(self._p.read(path), im)
+        self._store_archive(path, nd)
+        self._arc.pop(path.upper(), None)
+        return self.upgrade_get(code)
+
+    @safe
+    def upgrade_pic_reset(self, code):
+        from . import upgrade as U, vkstream
+        path = self._upgrade_pck(code)
+        pcs, tail = vkstream.split(self._p.read(path))
+        keep = [p for p in pcs if not (p.cls == 'vkDMATexture' and p.name == U.PIC_NAME)]
+        if len(keep) != len(pcs):
+            self._store_archive(path, vkstream.join(keep, tail))
+            self._arc.pop(path.upper(), None)
+        return self.upgrade_get(code)
+
+    # ------------------------------------------------------------ memory budget (membudget.py)
+    @safe
+    def level_memory(self, code, mp=False):
+        """Estimated game memory of the level as it is saved now (static + dynamic arenas)."""
+        from . import membudget
+        files = self._p.level_files(code, mp)
+        lpath = self._level_pck(code, mp)
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        wtr = self.level_water(code).get('path')
+        npc = tables.parse_npc(self._p.read_text(files['npc'])) if files.get('npc') else []
+        r = membudget.estimate(self._p.read(lpath), self._p.read(dpath), self._p.read(wtr) if wtr else None, npc,
+                               bool(self._p.settings.get('ram128')))
+        r['code'] = code
+        return r
+
+    @safe
+    def aspect_set(self, aspect):
+        from . import widescreen
+        aspect = aspect if aspect in widescreen.ASPECTS else ''
+        self._p.set('aspect', aspect)
+        return {'ok': True, 'aspect': aspect}
+
+    @safe
+    def ram128_set(self, on):
+        self._p.set('ram128', bool(on))
+        return {'ok': True, 'ram128': bool(on)}
 
     # ------------------------------------------------------------ HUD layout (hud.py)
     def _hud_pictures(self):

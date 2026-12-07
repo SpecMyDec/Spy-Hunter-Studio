@@ -276,3 +276,9 @@ body.th-grid .page:not(.full) { background: transparent; }
 .thpreset .sw { display: flex; height: 34px; } .thpreset .sw i { flex: 1; }
 .thpreset .nm { padding: 5px 8px; display: block; }
 body.th-wide { grid-template-columns: 214px 1fr; }
+
+.v3mem { position: absolute; right: 10px; top: 10px; background: var(--overlay2); padding: 6px 10px; border-radius: 6px; font-size: 12px; min-width: 190px; pointer-events: auto; z-index: 5; }
+.v3mem .bar { height: 6px; border-radius: 3px; background: rgba(255,255,255,.12); margin-top: 4px; overflow: hidden; }
+.v3mem .bar > div { height: 100%; }
+.v3mem.ok .bar > div { background: #4caf6a; } .v3mem.tight .bar > div { background: #e5a03a; } .v3mem.over .bar > div { background: #e05050; }
+.v3mem.over b { color: #ff8080; }

@@ -75,6 +75,10 @@ NOT_ON_DISC = {'NPC_Ramp_Truck', 'NPC_Crane', 'NPC_Hummer', 'NPC_Pol_Polizei', '
                'NPC_L_Cargo_Ship', 'NPC_S_Cargo_Ship', 'NPC_Oil_Tanker', 'NPC_Tug_Boat', 'NPC_Shrimp_Boat',
                'NPC_Cigarette_Boat', 'Stealth_Car', 'Smoke_Stack', 'M_Launcher', 'Enemy_White_Rabbit'}
 
+# TARGET.TXT types whose model is in no archive on the disc (cut content)
+TARGET_NO_MODEL = {'Green_Bouy', 'Nostra_Ship', 'Red_Bouy', 'Target_LPMan', 'Target_Mid_Laser', 'Target_Pickup',
+                   'Target_Red_Boat', 'Target_defense_crane'}
+
 # types whose model only loads in their own level (none known since the importer copies
 # every texture and texture sequence a model names): {type: level code}
 HOME_ONLY = {}
@@ -231,8 +235,13 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
     # a sequence the source holds only inside another object (KW2 keeps mine_bolt.vkts in
     # nostra_generator.vk) cannot be copied: the level would crash loading the water mine,
     # so this source will not do (the caller tries the next level with the type)
+    # (a sequence held inside one of the copied objects themselves comes along with it:
+    # IES_chopper_gate.vk carries its own stealth_gate.vkts)
+    inside = set()
+    for i in idx:
+        inside |= seq_defined(sp[i].body)
     lost = sorted(k for k in strings if k.lower().endswith('.vkts') and k.lower() not in src_seq
-                  and k.lower() not in dst_seq)
+                  and k.lower() not in dst_seq and k.lower() not in inside)
     if lost:
         raise MissingSequence(f'{model}: texture sequence {lost[0]} cannot be copied from this level')
     for i in seqs:          # a sequence names its frames: textures in XX.PCK (mine_bolt01.rgba ...)
@@ -349,6 +358,20 @@ def fix_order(d, shipped_d):
     return vkstream.join(pcs, tail), moved
 
 
+_SEQ_DEF = re.compile(rb'vkTextureSequence\x00.\x00\x00\x03\x00\x00\x00\x00(....)', re.S)
+
+
+def seq_defined(body):
+    """Names (lower case) of texture sequences DEFINED inside an object (a zero u32 after the
+    class tag, then the name and its frames), not just referenced by it."""
+    out = set()
+    for m in _SEQ_DEF.finditer(body):
+        n = struct.unpack('<I', m.group(1))[0]
+        if 0 < n < 200:
+            out.add(body[m.end():m.end() + n - 1].decode('latin1', 'replace').lower())
+    return out
+
+
 def missing_sequences(d):
     """Texture sequences (.vkts) the archive's models name but the archive lacks."""
     pcs, _ = vkstream.split(d)
@@ -357,9 +380,10 @@ def missing_sequences(d):
     for p in pcs:
         if p.cls != 'vkModel':
             continue
+        own = seq_defined(p.body)                     # sequences the model holds itself
         for m in NAMES.finditer(p.body):
             n = m.group(1).decode('latin1')
-            if n.lower().endswith('.vkts') and n.lower() not in have and n not in out:
+            if n.lower().endswith('.vkts') and n.lower() not in have and n not in out and n.lower() not in own:
                 out.append(n)
     return out
 

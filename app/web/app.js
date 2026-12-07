@@ -40,6 +40,8 @@ function applyState(s) {
   $('#setPcsx2').value = s.settings.pcsx2 || '';
   $('#setOut').value = s.settings.out_iso || '';
   if ($('#optDebugMod')) $('#optDebugMod').checked = !!s.settings.debug_mod;
+  if ($('#optRam128')) $('#optRam128').checked = !!s.settings.ram128;
+  if ($('#optAspect')) $('#optAspect').value = s.settings.aspect || '';
   const st = $('#isoStatus');
   st.textContent = s.iso_ok ? 'Spy Hunter (USA) disc found.' : s.iso_msg;
   st.className = 'status ' + (s.iso_ok ? 'ok' : 'bad');
@@ -52,8 +54,17 @@ function applyState(s) {
   }
   $('#topstatus').textContent = s.iso_ok ? `${s.modded.length} modded file${s.modded.length === 1 ? '' : 's'} · workspace: ${s.workspace}` : s.iso_msg;
 }
-async function refreshState() { applyState(await call('state')); }
+async function refreshState() { applyState(await call('state')); if (window.V3D && V3D.memRefresh) V3D.memRefresh(); }
 document.addEventListener('change', async e => {
+  if (e.target && e.target.id === 'optRam128') {
+    await call('ram128_set', e.target.checked); await refreshState();
+    toast(e.target.checked ? '128 MB RAM on for the next Build (turn on "Enable 128MB RAM (Dev Console)" in PCSX2)' : '128 MB RAM off for the next Build');
+    if (window.V3D && V3D.memRefresh) V3D.memRefresh();
+  }
+  if (e.target && e.target.id === 'optAspect') {
+    await call('aspect_set', e.target.value); await refreshState();
+    toast(e.target.value ? `Screen shape ${e.target.value} for the next Build` : 'The game’s 4:3 for the next Build');
+  }
   if (e.target && e.target.id === 'optDebugMod') {
     applyState(await call('set_debug_mod', e.target.checked));
     toast(e.target.checked ? 'Debug mod on: it goes into the next Build' : 'Debug mod off for the next Build');
@@ -642,6 +653,41 @@ async function renderLevelSettings(force = false) {
         if (window.V3D) V3D.setSkyRot(0); await save(); } }, 'Game default')),
       el('p', { class: 'hint' }, 'Draw distance: how far the level, its fog and the camera’s far clip reach (like the debug mod’s far view, which doubles it again). Far views draw more and can slow the game down; 2-player keeps the game’s. Sky turn: the sky dome turned about the up axis (the 3D view shows it). Both go into the disc when you build it.')));
   }
+  // time limit and the weapons selected at the start (levelstart.py)
+  {
+    const T = { time: S.time, start: [...(S.start || [0, 0])] };
+    const mm = el('input', { type: 'number', min: 0, max: 99, value: Math.floor(T.time / 60), style: 'width:56px' });
+    const ss = el('input', { type: 'number', min: 0, max: 59, value: T.time % 60, style: 'width:56px' });
+    const saveStart = async () => {
+      const r = await call('level_start_set', code, T.time, T.start);
+      if (r && !r.error) { Object.assign(S, r); refreshState(); toast('Saved (it goes into the game when you build the disc)'); }
+    };
+    const setTime = () => {
+      T.time = Math.max(S.time_range[0], Math.min(S.time_range[1], (+mm.value || 0) * 60 + (+ss.value || 0)));
+      mm.value = Math.floor(T.time / 60); ss.value = T.time % 60; saveStart();
+    };
+    mm.onchange = setTime; ss.onchange = setTime;
+    const fmt = t => `${Math.floor(t / 60)}:${String(t % 60).padStart(2, '0')}`;
+    const pick = (opts, i) => {
+      const sel = el('select', {});
+      for (const [v, n] of opts) sel.append(el('option', { value: v }, n));
+      sel.value = opts.some(o => o[0] === T.start[i]) ? T.start[i] : 0;
+      sel.onchange = () => { T.start[i] = +sel.value; saveStart(); };
+      return sel;
+    };
+    box.append(sec('Time limit and starting weapons',
+      el('div', { class: 'row gap' }, el('span', { class: 'small', style: 'width:110px' }, 'Time limit'), mm, el('span', {}, ':'), ss,
+        el('span', { class: 'small dim' }, `game: ${fmt(S.time_default)}`),
+        el('button', { disabled: T.time === S.time_default, onclick: () => { T.time = S.time_default; mm.value = Math.floor(T.time / 60); ss.value = T.time % 60; saveStart(); } }, 'Game default')),
+      el('div', { class: 'row gap', style: 'margin-top:6px' }, el('span', { class: 'small', style: 'width:110px' }, 'Start with'),
+        pick(S.start_offensive, 0), pick(S.start_defensive, 1)),
+      el('p', { class: 'hint' }, 'The mission clock counts down from the time limit (the load screen and the mission card show it too); at 0:00 the mission fails. Under a minute, the one-minute warning plays at the start. ' +
+        'Start with: the weapons selected when the level starts (only weapons this level has; change them in Weapons below). After the bike, a respawn or a weapons van, the game goes back to the oil slick as usual.' +
+        (S.mission ? ' Every custom level shares these.' : ''))));
+  }
+  const upBox = el('div', {});
+  box.append(upBox);
+  renderUpgrade(upBox, code, sec);
   const objBox = el('div', {});
   box.append(objBox);
   renderObjectives(objBox, code);
@@ -680,6 +726,24 @@ async function renderLevelSettings(force = false) {
       el('button', { disabled: !S.weapons_own, onclick: async () => { await apply('level_weapons_set', null, null); toast('Weapons back to the game\u2019s'); } }, 'Game default')),
     el('p', { class: 'hint' }, 'Ammo can be lowered, not raised: the HUD’s ammo dial is sized for the game’s amount. Keep the machine gun and at least one of oil, smoke and flame: the weapon switch needs one of each. A weapon the level never had brings its effects along (their counts on the Effects tab, their models copied from a level that has them).')));
   box.append(el('p', { class: 'hint' }, 'Each change here is saved straight away. Revert level puts all of it back.'));
+}
+
+/* The upgrade shown when the mission is completed (upgrade.py): caption and picture. */
+async function renderUpgrade(box, code, sec) {
+  const r = await call('upgrade_get', code);
+  if (!r || r.error || !r.available || !LV.data || LV.data.code !== code) return;
+  box.innerHTML = '';
+  const apply = async (fn, ...a) => { const x = await call(fn, code, ...a); if (x && !x.error && !x.cancelled) { refreshState(); renderUpgrade(box, code, sec); return x; } };
+  const inp = el('input', { value: r.text, placeholder: r.text_default, maxlength: r.max, style: 'flex:1', title: 'Empty = the game’s caption' });
+  inp.onchange = async () => { if (await apply('upgrade_set', inp.value)) toast('Upgrade caption saved (it goes into the game when you build the disc)'); };
+  const img = r.picture ? el('img', { src: r.picture, style: 'width:64px;height:64px;image-rendering:pixelated;border-radius:4px;background:#0b1a33' }) : el('span', { class: 'dim small' }, 'no picture');
+  box.append(sec('Upgrade screen',
+    el('div', { class: 'row gap' }, el('span', { class: 'small', style: 'width:110px' }, 'Caption'), inp),
+    el('div', { class: 'row gap', style: 'margin-top:6px;align-items:center' }, el('span', { class: 'small', style: 'width:110px' }, 'Picture'), img,
+      el('button', { onclick: async () => { if (await apply('upgrade_pic')) toast('Upgrade picture saved'); } }, 'Choose picture…'),
+      el('button', { disabled: !r.custom_picture, onclick: async () => { if (await apply('upgrade_pic_reset')) toast('The game’s picture'); } }, 'Game’s picture')),
+    el('p', { class: 'hint' }, 'Shown under “UPGRADE :” when the mission is completed (the same text in every language). It is only a picture and a caption: what the next mission gives comes from that level’s Weapons. The picture is made 64 × 64 like the game’s.' +
+      (r.shared ? ` The caption is shared by every custom level (up to ${r.max} letters); each custom level has its own picture.` : ' All captions together have to fit the game’s text space (about 240 letters).'))));
 }
 
 /* Objectives per level (objectives.py): every objective of the game with a tick, its number
@@ -874,7 +938,7 @@ function renderEditor() {
     if (f[0] === 'Type' && (LV.data.all_types[b.kind] || []).length) {
       const { lt, all } = typeOptions(b.kind);
       input = el('select', {});
-      const g1 = el('optgroup', { label: 'Used in this level' }), g2 = el('optgroup', { label: b.kind === 'AI' ? 'Other levels (copied into this level when you save)' : 'Other levels (model may not be loaded here)' });
+      const g1 = el('optgroup', { label: 'Used in this level' }), g2 = el('optgroup', { label: (b.kind === 'AI' || b.kind === 'Target') ? 'Other levels (copied into this level when you save)' : 'Other levels (model may not be loaded here)' });
       for (const t of lt) g1.append(el('option', { value: t }, t));
       for (const t of all) g2.append(el('option', { value: t }, t));
       if (![...lt, ...all].includes(f[1])) g1.append(el('option', { value: f[1] }, f[1]));
@@ -891,7 +955,7 @@ function renderEditor() {
   box.append(kv);
   // type not used in this level -> warn
   const t = getField(b, 'Type');
-  if (t && LV.data.level_types[b.kind] && !LV.data.level_types[b.kind].includes(t))
+  if (t && b.kind !== 'AI' && b.kind !== 'Target' && LV.data.level_types[b.kind] && !LV.data.level_types[b.kind].includes(t))
     box.append(el('div', { class: 'warnline' }, `⚠ ${t} is not used anywhere in this level originally. Its model may not be in this level's archive; test it in game.`));
   const addRow = el('div', { class: 'row gap', style: 'margin-top:8px' });
   const keySel = el('select', {});

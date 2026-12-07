@@ -151,6 +151,7 @@ class Asm:
     def mov_s(self, fd, fs): self._F(0x10, 0, _f(fs), _f(fd), 6)
     def neg_s(self, fd, fs): self._F(0x10, 0, _f(fs), _f(fd), 7)
     def cvt_s_w(self, fd, fs): self._F(0x14, 0, _f(fs), _f(fd), 0x20)
+    def cvt_w_s(self, fd, fs): self._F(0x10, 0, _f(fs), _f(fd), 0x24)   # truncates on the R5900
     def c_lt_s(self, fs, ft): self._F(0x10, _f(ft), _f(fs), 0, 0x34)
     def c_eq_s(self, fs, ft): self._F(0x10, _f(ft), _f(fs), 0, 0x32)
 

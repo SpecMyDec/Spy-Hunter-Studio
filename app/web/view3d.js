@@ -238,6 +238,30 @@ function fly(dt) {
 const b64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
 const rowsOf = m => { const e = m.elements; return [[e[0], e[1], e[2], e[3]], [e[4], e[5], e[6], e[7]], [e[8], e[9], e[10], e[11]], [e[12], e[13], e[14], e[15]]]; };
 const fromRows = rows => new THREE.Matrix4().fromArray(rows.flat());   // our row-vector matrix -> three
+/* memory budget readout (membudget.py), top right of the viewport */
+let memTimer = null;
+function memRefresh() {
+  clearTimeout(memTimer);
+  memTimer = setTimeout(async () => {
+    const box = document.getElementById('v3mem');
+    if (!box || !V.visible || !LV.data) { if (box) box.style.display = 'none'; return; }
+    const r = await call('level_memory', LV.data.code, LV.data.mp);
+    if (!r || r.error) { box.style.display = 'none'; return; }
+    const MB = n => (n / 1048576).toFixed(1);
+    const pct = Math.min(100, 100 * r.used / r.budget);
+    box.className = 'v3mem ' + r.state;
+    box.innerHTML = '';
+    box.append(el('div', {}, el('b', {}, `Memory ${MB(r.used)} / ${MB(r.budget)} MB`), el('span', { class: 'dim' }, r.free >= 0 ? ` · ${MB(r.free)} free` : ` · ${MB(-r.free)} over`)),
+      el('div', { class: 'bar' }, el('div', { style: `width:${pct}%` })));
+    box.title = `Estimated game memory for this level as saved (±0.3 MB).
+Level archive (geometry, textures${r.water ? ', water' : ''}): ${MB(r.static)} MB
+Models, ${r.bots} traffic/enemy vehicles and the rest: ${MB(r.dynamic)} MB
+` +
+      (r.state === 'over' ? 'Under 1.2 MB free: the level will probably not finish loading.' : r.state === 'tight' ? '1.2-2 MB free: tight; test it in game.' : '2 MB or more free.') +
+      (r.ram128 ? '\n128 MB RAM is on (Build page).' : '\nToo full? Turn on 128 MB RAM on the Build page (PCSX2 only).') + '\nLarge object lists and props are not counted.';
+    box.style.display = '';
+  }, 400);
+}
 function setStatus(s) { const e = document.getElementById('v3status'); if (e) { e.textContent = s; e.style.display = s ? '' : 'none'; } }
 function texture(dataUrl, key) {
   if (!dataUrl) return null;
@@ -263,6 +287,7 @@ async function loadLevel(force = false) {
   if ((V.key === key && !force) || V.loading) return;
   V.loading = true;
   const keepCam = V.key === key;
+  memRefresh();
   setStatus('Loading level geometry…');
   try {
     const d = await call('level_geometry', LV.data.code, LV.data.mp);
@@ -1915,6 +1940,7 @@ window.V3D = {
     document.getElementById('help3d').hidden = !on;
     document.getElementById('help2d').hidden = on;
     if (!on) { cancelPlacing(); return; }
+    memRefresh();
     if (!V.inited) init();
     resize();
     V.renderer.domElement.focus();
@@ -1938,6 +1964,7 @@ window.V3D = {
     if (V.visible) loadLevel(); else { V.data = null; renderWorldTab(); }
   },
   blocksChanged() { V.dirtyMarkers = true; },
+  memRefresh() { memRefresh(); },
   frame() { frameSelection(); },
   setPickMode(m) {
     V.allMode = m === 'all';
