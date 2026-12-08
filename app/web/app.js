@@ -185,7 +185,17 @@ const NEW_TEMPLATES = {
   VanDrop: [['XYZ', ''], ['Last', '0'], ['Enabled', '1']],
   StartPos: [['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Enabled', '1']],
   Traffic: [['Type', 'NPC_Sports_Car'], ['XYZ', ''], ['HPR', '0.000000 0.000000 0.000000'], ['Speed', '40.000000'], ['Enabled', '1'], ['TrigXYZ', '']],
+  // gates across the road (LeftXYZ to RightXYZ), as the shipped levels write them
+  Waypoint: [['LeftXYZ', ''], ['RightXYZ', ''], ['Objective', '-1'], ['Height', '8.000000'], ['Enabled', '1']],
+  Reverb: [['LeftXYZ', ''], ['RightXYZ', ''], ['Type', '1'], ['Depth', '0.500000'], ['Enabled', '1']],
+  Voice: [['LeftXYZ', ''], ['RightXYZ', ''], ['Type', '48'], ['Enabled', '1']],
+  Splash: [['XYZ', ''], ['Radius', '0.500000'], ['Depth', '1.000000'], ['Delay', '0.100000'], ['Enabled', '1']],
 };
+/* Reverb Type = the sound chip's reverb preset (ShAudio::SetReverb -> asRevPreset, 0 to 10;
+   Depth 0 to 1); the PS2 SPU2's standard reverb modes, in their order */
+const REVERB_PRESETS = ['Off', 'Room', 'Studio (small)', 'Studio (medium)', 'Studio (large)', 'Hall', 'Space', 'Echo', 'Delay', 'Pipe', 'Preset 10'];
+const GATE_KINDS = new Set(['Waypoint', 'Reverb', 'Voice']);
+const GATE_HALF = 10;      // a new gate is 20 units wide (the shipped ones are ~18)
 // traffic = AI blocks whose Type is a civilian NPC_ vehicle; shown, filtered and added as their own kind
 function isTraffic(b) { return b.kind === 'AI' && /^NPC_/.test(getField(b, 'Type') || ''); }
 function dispKind(b) { return isTraffic(b) ? 'Traffic' : b.kind; }
@@ -828,9 +838,15 @@ function parseXYZ(s) {
   const v = s.trim().split(/\s+/).map(Number);
   return v.length >= 2 && v.every(isFinite) ? v : null;
 }
+function voiceName(t) {
+  const n = ((LV.data && LV.data.voice_names) || [])[+t];
+  return n ? `${t}: ${n}` : `voice ${t}`;
+}
 function fmt6(v) { return (Math.round(v * 1e6) / 1e6).toFixed(6); }
 function blockLabel(b) {
   const t = getField(b, 'Type');
+  if (b.kind === 'Voice' && t != null) return voiceName(t);
+  if (b.kind === 'Reverb' && t != null) return `${REVERB_PRESETS[+t] || 'preset ' + t} ${getField(b, 'Depth') != null ? '\u00b7 depth ' + (+getField(b, 'Depth')).toFixed(2) : ''}`;
   return t ? t : (b.kind === 'Waypoint' ? `objective ${getField(b, 'Objective') ?? ''}` : '');
 }
 
@@ -935,7 +951,14 @@ function renderEditor() {
     box.append(el('p', { class: 'hint' }, `${tcur} comes from another level. When you save, its vehicle (model, wheels, wreck pieces, animation and textures) is copied into this level so the game can build it.`));
   b.fields.forEach((f, fi) => {
     let input;
-    if (f[0] === 'Type' && (LV.data.all_types[b.kind] || []).length) {
+    if (f[0] === 'Type' && (b.kind === 'Voice' || b.kind === 'Reverb')) {
+      const names = b.kind === 'Voice' ? (LV.data.voice_names || []) : REVERB_PRESETS;
+      input = el('select', {});
+      names.forEach((n, i) => input.append(el('option', { value: String(i) }, `${i}: ${n}`)));
+      if (!(+f[1] >= 0 && +f[1] < names.length && String(+f[1]) === f[1])) input.append(el('option', { value: f[1] }, f[1]));
+      input.value = f[1];
+      input.addEventListener('change', () => { f[1] = input.value; changed(); renderEditor(); });
+    } else if (f[0] === 'Type' && (LV.data.all_types[b.kind] || []).length) {
       const { lt, all } = typeOptions(b.kind);
       input = el('select', {});
       const g1 = el('optgroup', { label: 'Used in this level' }), g2 = el('optgroup', { label: (b.kind === 'AI' || b.kind === 'Target') ? 'Other levels (copied into this level when you save)' : 'Other levels (model may not be loaded here)' });
@@ -953,9 +976,16 @@ function renderEditor() {
       el('button', { class: 'x', title: 'Remove this line', onclick: () => { b.fields.splice(fi, 1); changed(); renderEditor(); } }, '×'));
   });
   box.append(kv);
+  const KIND_HINT = {
+    Waypoint: 'A gate across the road from LeftXYZ to RightXYZ (drag its two ends). Driving through it completes the objective in Objective (0 = the main one, -1 = the end of the mission). Its ends must sit a little under the road with Height about 8, or the car passes over it.',
+    Reverb: 'A gate: driving through it switches the sound echo to this preset (Off, Room, Hall, Pipe for tunnels...). Depth is how strong it is, 0 to 1. Put another gate after it to switch back (for example Off or Room at 0.5, the most used setting).',
+    Voice: 'A gate: driving through it plays this speech line once (the game uses 48, approaching rendezvous location, most). The lines can be replaced on the Audio page.',
+    Splash: 'A water splash at XYZ: Radius is its size, Depth how deep under the surface it starts, Delay the seconds before it plays.',
+  };
+  if (KIND_HINT[b.kind]) box.append(el('p', { class: 'hint' }, KIND_HINT[b.kind]));
   // type not used in this level -> warn
   const t = getField(b, 'Type');
-  if (t && b.kind !== 'AI' && b.kind !== 'Target' && LV.data.level_types[b.kind] && !LV.data.level_types[b.kind].includes(t))
+  if (t && b.kind !== 'AI' && b.kind !== 'Target' && b.kind !== 'Voice' && b.kind !== 'Reverb' && LV.data.level_types[b.kind] && !LV.data.level_types[b.kind].includes(t))
     box.append(el('div', { class: 'warnline' }, `⚠ ${t} is not used anywhere in this level originally. Its model may not be in this level's archive; test it in game.`));
   const addRow = el('div', { class: 'row gap', style: 'margin-top:8px' });
   const keySel = el('select', {});
@@ -1111,10 +1141,13 @@ function addObject() {
   if (window.V3D && V3D.isVisible()) { const c = V3D.center(); LV.view.cx = c[0]; LV.view.cy = c[1]; }
   const z = nearestTrackZ(LV.view.cx, LV.view.cy);
   const c = { kind, index: -1, pre: '\n', fields: tpl.map(([k, v]) => [k, v]) };
+  const g = GATE_KINDS.has(kind) ? gateAcross(LV.view.cx, LV.view.cy, kind === 'Waypoint' ? -1 : 0) : null;   // a waypoint a little under the road, or the car passes over it
   for (const f of c.fields) {
     if (f[0] === 'XYZ') f[1] = [LV.view.cx, LV.view.cy, z].map(fmt6).join(' ');
     if (f[0] === 'TrigXYZ') f[1] = [LV.view.cx - 60, LV.view.cy, z].map(fmt6).join(' ');
-    if (f[0] === 'Type') {
+    if (g && f[0] === 'LeftXYZ') f[1] = g[0].map(fmt6).join(' ');
+    if (g && f[0] === 'RightXYZ') f[1] = g[1].map(fmt6).join(' ');
+    if (f[0] === 'Type' && kind !== 'Voice' && kind !== 'Reverb') {
       const { lt, all } = typeOptions(kind);
       const pool = pick === 'Traffic' ? [...lt, ...all].filter(t => /^NPC_/.test(t)) : lt.filter(t => !/^NPC_/.test(t));
       if (pool.length) f[1] = pool[0]; else if (lt.length && pick !== 'Traffic') f[1] = lt[0];
@@ -1127,6 +1160,17 @@ function addObject() {
   LV.hidden.delete(pick); LV.hidden.delete(kind); setLevelFiltersUI();
   renumber(); select(at + 1); changed();
   toast(`Added ${pick} at the map centre. Drag it where you want it.`);
+}
+/* a gate's two ends: across the nearest AI line at (x, y), GATE_HALF each side, at road height */
+function gateAcross(x, y, dz = 0) {
+  let best = 1e18, p = null, q = null;
+  for (const s of LV.data.splines) for (let i = 0; i + 1 < s.length; i++) {
+    const d = (s[i][0] - x) ** 2 + (s[i][1] - y) ** 2; if (d < best) { best = d; p = s[i]; q = s[i + 1]; }
+  }
+  let dx = 1, dy = 0, z = 0;
+  if (p) { dx = q[0] - p[0]; dy = q[1] - p[1]; z = p[2]; }
+  const n = Math.hypot(dx, dy) || 1, nx = -dy / n * GATE_HALF, ny = dx / n * GATE_HALF;
+  return [[x + nx, y + ny, z + dz], [x - nx, y - ny, z + dz]];
 }
 function nearestTrackZ(x, y) {
   let best = 1e18, z = 0;

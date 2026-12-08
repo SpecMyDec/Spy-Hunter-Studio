@@ -266,6 +266,25 @@ class Api(MediaMixin, UpdateMixin):
             self._types_cache = {k: sorted(v) for k, v in seen.items()}
         return self._types_cache
 
+    VOX_TABLE, VOX_COUNT = 0x348140, 69      # SpyVoxId -> 'mc3/<group> - <line>.mc3' (PlaySpeech takes id < 0x45)
+
+    def _voice_names(self):
+        """The speech lines a Voice gate's Type plays (ShVoiceTrigger -> PlaySpeech(SpyVoxId)),
+        read from the program's own table: ['Group - line', ...] by id."""
+        if getattr(self, '_vox_cache', None) is None:
+            import struct
+            out = []
+            try:
+                d = self._p.read(ELF, original=True)
+                for i in range(self.VOX_COUNT):
+                    v = struct.unpack_from('<I', d, self.VOX_TABLE - 0xFF000 + 4 * i)[0] - 0xFF000
+                    nm = d[v:d.index(b'\0', v)].decode('latin1')
+                    out.append(nm.split('/', 1)[-1].rsplit('.', 1)[0])
+            except Exception:      # noqa: BLE001
+                out = []
+            self._vox_cache = out
+        return self._vox_cache
+
     @safe
     def level_load(self, code, mp=False):
         files = self._p.level_files(code, mp)
@@ -288,7 +307,7 @@ class Api(MediaMixin, UpdateMixin):
                 'blocks': [b.to_dict() for b in of.blocks],
                 'splines': sp, 'npc': npc, 'pfx': pfx,
                 'level_types': {k: sorted(v) for k, v in level_types.items()},
-                'all_types': self._all_types(), 'kinds': KIND_ORDER, 'size': self.level_size(code)}
+                'all_types': self._all_types(), 'voice_names': self._voice_names(), 'kinds': KIND_ORDER, 'size': self.level_size(code)}
 
     @safe
     def level_save(self, code, mp, blocks, npc=None, pfx=None):

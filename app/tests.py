@@ -630,7 +630,24 @@ def main():
         _kd, _pd = api._p.read('KW2/KW2D.PCK', original=True), api._p.read('PAN2/PAN2D.PCK', original=True)
         assert aitypes.import_type(_pd, api._p.read('PAN2/PAN2.PCK', original=True), _kd,
                                    api._p.read('KW2/KW2.PCK', original=True), 'IES_chopper_gate.vk')[2]
+        # IES_chopper_turbo.vk names its textures by other paths than PG1 2-player stores them
+        # under ('../../../vehicles/civilians/IES_chopper.rgb' vs 'IES_chopper.rgb'): matched by
+        # file name, both come along (PAN2 crashed in vkPS2Shader::read without them)
+        _pt = api._p.read('PAN2/PAN2.PCK', original=True)
+        _nd, _nt, _cop = aitypes.import_type(_pd, _pt, api._p.read('PG1/MPPG1D.PCK', original=True),
+                                             api._p.read('PG1/MPPG1.PCK', original=True), 'IES_chopper_turbo.vk')
+        _tn = {(p.name or '').replace(chr(92), '/').split('/')[-1].lower() for p in vkstream.split(_nt)[0] if p.cls == 'vkDMATexture'}
+        assert _cop and {'ies_chopper.rgb', 'ies_chopper_gate.rgb', 'turbo_gate1.rgb'} <= _tn, _cop
+        # a level that already got the model (from 1.21.1 or older) gets the textures on its next save
+        _nd2, _nt2, _cop2 = aitypes.import_type(_nd, _pt, api._p.read('PG1/MPPG1D.PCK', original=True),
+                                                api._p.read('PG1/MPPG1.PCK', original=True), 'IES_chopper_turbo.vk')
+        assert not _cop2 and len(_nt2) == len(_nt)
+        assert aitypes.import_type(_nd, _nt, api._p.read('PG1/MPPG1D.PCK', original=True),
+                                   api._p.read('PG1/MPPG1.PCK', original=True), 'IES_chopper_turbo.vk')[1] is _nt
         assert ('SatCom', 'sat_comm.vk') in api._models_for_blocks([objtxt.Block('SatCom', 0)])
+        # Voice gates: Type = the program's speech line id (48 = the one most levels use)
+        _vn = api._voice_names()
+        assert len(_vn) == 69 and _vn[48] == 'Rendezvous - approaching rendezvous location' and _vn[50].startswith('Road Blocks'), _vn[:3]
         # memory estimate (membudget.py) close to the measured levels
         from shstudio import membudget as _mb
         _rd = lambda f: api._p.read(f, original=True)

@@ -221,9 +221,19 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
             idx.add(j)
             todo.append(j)
     family = {base_of(sp[i]) for i in idx}         # the type's objects and everything they name
+    family_idx = set(idx)
     idx = {i for i in idx if base_of(sp[i]) not in have}
     if not idx:
-        return dst_d, dst_t, []
+        # all its objects are there already (copied by an older version): still add the
+        # textures they name that the level lacks (1.21.1 and older missed some)
+        fam = [sp[i] for i in sorted(family_idx)]
+        strings = set()
+        for p in fam:
+            strings |= {m.group(1).decode('latin1') for m in NAMES.finditer(p.body)}
+        try:
+            return dst_d, _copy_textures(dst_t, src_t, _texture_names(fam, src_d, src_t, strings, sms)), []
+        except KeyError:        # a texture this source does not have: leave the level as it is
+            return dst_d, dst_t, []
     # texture sequences the copied objects name (the water mine's mine_bolt.vkts; each
     # holds its own frames) that the level lacks: the game crashes looking them up
     dst_seq = {(p.name or '').lower() for p in vkstream.split(dst_d)[0] if p.cls == 'vkTextureSequence'}
@@ -248,25 +258,7 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
         strings |= {m.group(1).decode('latin1') for m in NAMES.finditer(sp[i].body)}
     idx |= seqs
     copied = [sp[i] for i in sorted(idx)]          # the source level's order: dependencies first
-    # textures used by the copied models (by their exact names, as the models name them)
-    texnames = []
-    for p in copied:
-        if p.cls != 'vkModel':
-            continue
-        nm = (p.path or '').replace(chr(92), '/').split('/')[-1]
-        ob = sms.get(nm)
-        if ob is None:
-            continue
-        r = models.read_model(src_d, ob)
-        for part in (r['parts'] if r else []):
-            if part['tex'] and part['tex'] not in texnames:
-                texnames.append(part['tex'])
-    # and every other texture they name (a second texture of a part the reader skips,
-    # such as the Mid_Tower's gun_side.rgb): missing ones crash the game's shader loader
-    src_tex = {p.name for p in vkstream.split(src_t)[0] if p.cls == 'vkDMATexture'}
-    for t in sorted(strings):
-        if t in src_tex and t not in texnames:
-            texnames.append(t)
+    texnames = _texture_names(copied, src_d, src_t, strings, sms)
     # objects go in front of the first prop list (with the other models), and in front of
     # any of the family already there: a model has to come after the models it names
     dp, tail = vkstream.split(dst_d)
@@ -298,10 +290,47 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
     for p in copied:
         if (p.path or '').replace(chr(92), '/').split('/')[-1].lower() in NEEDS_STANDIN_WHEELS:
             new_d = stand_in_wheels(new_d, p.path)
-    # textures into XX.PCK after the last texture (where model textures live)
+    return new_d, _copy_textures(dst_t, src_t, texnames), [(p.path or '').split('/')[-1] for p in copied]
+
+
+def _texture_names(pieces, src_d, src_t, strings, sms):
+    """The textures copied objects use, as they name them."""
+    # textures used by the copied models (by their exact names, as the models name them)
+    texnames = []
+    for p in pieces:
+        if p.cls != 'vkModel':
+            continue
+        nm = (p.path or '').replace(chr(92), '/').split('/')[-1]
+        ob = sms.get(nm)
+        if ob is None:
+            continue
+        r = models.read_model(src_d, ob)
+        for part in (r['parts'] if r else []):
+            if part['tex'] and part['tex'] not in texnames:
+                texnames.append(part['tex'])
+    # and every other texture they name (a second texture of a part the reader skips,
+    # such as the Mid_Tower's gun_side.rgb): missing ones crash the game's shader loader
+    # A model may name a texture by another path than the archive stores it under:
+    # IES_chopper_turbo.vk names '../../../vehicles/civilians/IES_chopper.rgb', and the
+    # archive has 'IES_chopper.rgb'. The game matches them by file name, so match those too
+    # (the copy below finds the source texture by file name).
+    src_tex = {p.name for p in vkstream.split(src_t)[0] if p.cls == 'vkDMATexture'}
+    src_base = {n.replace(chr(92), '/').split('/')[-1].lower() for n in src_tex}
+    for t in sorted(strings):
+        if t in texnames:
+            continue
+        if t in src_tex or (re.search(r'\.rgba?$', t, re.I) and t.replace(chr(92), '/').split('/')[-1].lower() in src_base):
+            texnames.append(t)
+    return texnames
+
+
+def _copy_textures(dst_t, src_t, texnames):
+    """XX.PCK with the source textures named in texnames that it lacks added."""
+    # into XX.PCK after the last texture (where model textures live)
     tp, ttail = vkstream.split(dst_t)
     have = {p.name for p in tp if p.cls == 'vkDMATexture'}
     srcp = {p.name: p for p in vkstream.split(src_t)[0] if p.cls == 'vkDMATexture'}
+    have_base = {n.replace(chr(92), '/').split('/')[-1].lower() for n in have}   # the game matches by file name
     last = max(i for i, p in enumerate(tp) if p.cls == 'vkDMATexture')
     taken = set()           # source textures already copied: a model may name one texture two
     for t in texnames:      # ways (weapon_mine.rgb / ../weapons/textures/weapon_mine.rgb), and a
@@ -313,7 +342,7 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
             p = next((x for n, x in srcp.items() if n.replace(chr(92), '/').split('/')[-1].lower() == key), None)
         if p is None:
             raise KeyError(f'texture {t} not found in the source level')
-        if p.name in have or id(p) in taken:
+        if p.name in have or id(p) in taken or p.name.replace(chr(92), '/').split('/')[-1].lower() in have_base:
             continue
         taken.add(id(p))
         q = vkstream.Piece()
@@ -321,7 +350,10 @@ def import_type(dst_d, dst_t, src_d, src_t, model, extra=()):
         last += 1
         tp.insert(last, q)
         have.add(p.name)
-    return new_d, vkstream.join(tp, ttail), [(p.path or '').split('/')[-1] for p in copied]
+        have_base.add(p.name.replace(chr(92), '/').split('/')[-1].lower())
+    if not taken:
+        return dst_t            # nothing added: the same archive (callers check 'is not')
+    return vkstream.join(tp, ttail)
 
 
 def fix_order(d, shipped_d):
