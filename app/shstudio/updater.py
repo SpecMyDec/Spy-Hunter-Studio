@@ -18,11 +18,34 @@ import tempfile
 import threading
 import time
 import urllib.request
+import ssl
+
+try:
+    import certifi                      # Mozilla's root list, shipped with the app
+except ImportError:                     # pragma: no cover
+    certifi = None
 
 REPO = 'SpecMyDec/Spy-Hunter-Studio'
 UA = 'Satcom-updater'
 EXE = 'Satcom.exe'
 ZIP_DIR = 'Satcom'                      # the folder inside the release zip
+
+
+def _context():
+    """Windows' own roots plus certifi's: Windows fetches a missing root only when a browser
+    asks for it, so on some PCs the root under GitHub's certificate is not there yet and
+    Python's check fails (CERTIFICATE_VERIFY_FAILED)."""
+    ctx = ssl.create_default_context()
+    if certifi is not None:
+        try:
+            ctx.load_verify_locations(certifi.where())
+        except (OSError, ssl.SSLError):
+            pass
+    return ctx
+
+
+def _open(req, timeout):
+    return urllib.request.urlopen(req, timeout=timeout, context=_context())
 
 
 def _vt(v):
@@ -44,7 +67,7 @@ class UpdateMixin:
         try:
             req = urllib.request.Request(f'https://api.github.com/repos/{REPO}/releases/latest',
                                          headers={'User-Agent': UA, 'Accept': 'application/vnd.github+json'})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with _open(req, 20) as r:
                 rel = json.load(r)
         except Exception as ex:      # noqa: BLE001
             return {'ok': False, 'error': f'GitHub could not be reached: {ex}', 'current': cur}
@@ -94,8 +117,7 @@ class UpdateMixin:
         try:
             total = int(up['zip'].get('size') or 0)
             UpdateMixin._update_progress = {'stage': 'download', 'done': 0, 'total': total}
-            with urllib.request.urlopen(urllib.request.Request(up['zip']['browser_download_url'], headers=hdr),
-                                        timeout=60) as r, open(zpath, 'wb') as out:
+            with _open(urllib.request.Request(up['zip']['browser_download_url'], headers=hdr), 60) as r, open(zpath, 'wb') as out:
                 h = hashlib.sha256()
                 while True:
                     buf = r.read(1 << 16)
@@ -107,8 +129,7 @@ class UpdateMixin:
             if total and os.path.getsize(zpath) != total:
                 raise ValueError('the download is incomplete')
             if up.get('sha'):
-                with urllib.request.urlopen(urllib.request.Request(up['sha']['browser_download_url'], headers=hdr),
-                                            timeout=30) as r:
+                with _open(urllib.request.Request(up['sha']['browser_download_url'], headers=hdr), 30) as r:
                     want = r.read().decode('ascii', 'replace').split()[0].lower()
                 if want != h.hexdigest():
                     raise ValueError('the download does not match its published checksum')
