@@ -5,7 +5,8 @@
    the mouse wheel scales the selected piece, Shift+wheel turns it. Saved to the settings; the
    game program is patched when the disc is built. */
 
-const HUD = { d: null, lay: {}, saved: '{}', sel: null, drag: null, pics: {}, tinted: {}, scale: 1.25, hover: null, keep: true };
+const HUD = { d: null, lay: {}, saved: '{}', sel: null, drag: null, pics: {}, tinted: {}, scale: 1.25, hover: null, keep: true,
+  edges: {}, savedEdges: '{}' };
 const HUD_TINT = '#7f9cf0';
 const HUD_GROUP_LABEL = { left: 'Left pod (everything on it)', right: 'Right pod (everything on it)', mirror: 'Rear-view mirror' };
 
@@ -15,6 +16,7 @@ async function loadHud() {
   const r = await call('hud_get');
   if (!r || r.error) { box.innerHTML = '<p class="dim">Could not read the HUD.</p>'; return; }
   HUD.d = r; HUD.lay = JSON.parse(JSON.stringify(r.layout)); HUD.saved = JSON.stringify(r.layout);
+  HUD.edges = { ...(r.edges || {}) }; HUD.savedEdges = JSON.stringify(HUD.edges);
   HUD.pics = {}; HUD.tinted = {};
   await Promise.all(Object.entries(r.pictures).map(([n, url]) => new Promise(res => {
     const im = new Image(); im.onload = () => { HUD.pics[n] = im; res(); }; im.onerror = res; im.src = url;
@@ -25,7 +27,35 @@ async function loadHud() {
 /* a piece's entry: [dx, dy] or [dx, dy, sx, sy, rot] */
 const hudOff = k => { const v = HUD.lay[k] || [0, 0]; return [v[0], v[1]]; };
 const hudXf = k => { const v = HUD.lay[k]; return v && v.length >= 5 ? [v[2], v[3], v[4]] : [1, 1, 0]; };
-const hudDirty = () => JSON.stringify(hudClean(HUD.lay)) !== HUD.saved;
+const hudDirty = () => JSON.stringify(hudClean(HUD.lay)) !== HUD.saved || JSON.stringify(HUD.edges) !== HUD.savedEdges;
+/* wider screens (Build page screen shape): what a piece keeps its distance to (hud.py
+   edge_of): its own choice, else Auto = the edge (or the centre) nearest its middle */
+const HUD_EDGE_NAME = { left: 'Left edge', centre: 'Centre', right: 'Right edge' };
+function hudCentreX(k) {
+  const d = HUD.d, z = [0, 0];
+  if (k === 'left' || k === 'right') return d.anchor[k][0] + hudOff(k)[0] + d.pod_pivot[0];
+  if (k === 'mirror') return d.anchor.mirror[0] + hudOff('mirror')[0] + 128;
+  const p = d.pieces.find(x => x.key === k);
+  if (!p.pod) return d.bar_pivot[k][0] + hudOff(k)[0];
+  const psx = hudXf(p.pod)[0];
+  const pivot = d.anchor[p.pod][0] + hudOff(p.pod)[0] + d.pod_pivot[0];
+  return pivot + (d.centres[k][0] + hudOff(k)[0] - d.pod_pivot[0]) * psx;
+}
+function hudEdge(k) {
+  if (HUD.edges[k]) return HUD.edges[k];
+  const c = hudCentreX(k);
+  return c < 640 / 3 ? 'left' : c > 640 * 2 / 3 ? 'right' : 'centre';
+}
+function hudEdgeRow(k) {
+  const sel = el('select', { title: 'With a widescreen shape (Build page) the HUD is narrowed to fit; this is what the piece keeps its distance to, so pieces at the sides go out to the screen edges' });
+  const auto = (() => { const v = HUD.edges[k]; delete HUD.edges[k]; const a = hudEdge(k); if (v) HUD.edges[k] = v; return a; })();
+  sel.append(el('option', { value: '' }, `Auto (${HUD_EDGE_NAME[auto]})`));
+  for (const e of ['left', 'centre', 'right']) sel.append(el('option', { value: e }, HUD_EDGE_NAME[e]));
+  sel.value = HUD.edges[k] || '';
+  sel.onchange = () => { if (sel.value) HUD.edges[k] = sel.value; else delete HUD.edges[k]; renderHudSide(); };
+  return el('div', { class: 'row gap', style: 'align-items:center;margin-top:6px' },
+    el('span', { class: 'small', style: 'width:64px' }, 'Wide screen'), el('span', { class: 'small dim' }, 'keep to'), sel);
+}
 function hudClean(lay) {
   const o = {};
   for (const [k, v] of Object.entries(lay)) {
@@ -286,7 +316,7 @@ function hudXfPanel() {
   const k = HUD.sel;
   if (!k) return el('p', { class: 'small dim' }, 'Click a piece to scale or turn it.');
   if (k === 'mirror') return el('div', { class: 'wsec' }, el('h4', {}, 'Rear-view mirror'),
-    el('p', { class: 'small dim' }, 'The mirror can only be moved: its 3D picture is a fixed, upright rectangle in the game.'));
+    el('p', { class: 'small dim' }, 'The mirror can only be moved: its 3D picture is a fixed, upright rectangle in the game.'), hudEdgeRow(k));
   const [sx, sy, rot] = hudXf(k);
   const pct = v => Math.round(v * 1000) / 10;
   const num = (val, min, max, step, onset, w = 58) => {
@@ -310,6 +340,7 @@ function hudXfPanel() {
     el('div', { class: 'row gap', style: 'align-items:center;margin-top:4px' },
       el('span', { class: 'small', style: 'width:64px' }, 'Turn'), rI, el('span', { class: 'small dim' }, '° clockwise'),
       el('button', { class: 'small', disabled: sx === 1 && sy === 1 && rot === 0, onclick: () => { hudSetXf(k, 1, 1, 0); hudSet(k, ...hudOff(k)); drawHud(); renderHudSide(); } }, 'Normal size and turn')),
+    hudEdgeRow(k),
     hasText && rot ? el('p', { class: 'hint' }, 'The game cannot turn letters: the numbers and words stay upright and move with the piece.') : null);
 }
 
@@ -328,7 +359,9 @@ function renderHudSide() {
     const xfTag = (sx !== 1 || sy !== 1 || rot) ? el('span', { class: 'dim', style: 'margin-left:6px;font-weight:normal' },
       (sx === sy ? `${Math.round(sx * 100)}%` : `${Math.round(sx * 100)}×${Math.round(sy * 100)}%`) + (rot ? ` ${rot}°` : '')) : null;
     const name = el('span', { class: 'small', style: indent + (HUD.sel === k ? ';color:var(--accent,#ffd34d);font-weight:bold' : '') + ';cursor:pointer',
-      onclick: () => { HUD.sel = k; drawHud(); renderHudSide(); } }, hudLabel(k), xfTag);
+      onclick: () => { HUD.sel = k; drawHud(); renderHudSide(); } }, hudLabel(k), xfTag,
+      el('span', { class: 'dim', style: 'margin-left:6px;font-weight:normal', title: 'What it keeps its distance to on a wide screen' + (HUD.edges[k] ? '' : ' (Auto)') },
+        { left: '⇤', centre: '↔', right: '⇥' }[hudEdge(k)]));
     const num = (i) => {
       const inp = el('input', { type: 'number', value: o[i], step: 1, style: 'width:62px', 'data-hk': k, 'data-hi': i });
       inp.onchange = () => { const v = hudOff(k).slice(); v[i] = +inp.value || 0; hudSet(k, v[0], v[1]); drawHud(); renderHudSide(); };
@@ -341,19 +374,20 @@ function renderHudSide() {
   side.append(el('div', { class: 'wsec' }, el('h4', {}, 'Changes from the game’s HUD' + (dirty ? ' (not saved)' : '')), grid,
     el('div', { class: 'row gap', style: 'margin-top:8px' },
       el('button', { class: 'primary', disabled: !dirty, onclick: saveHud }, 'Save HUD'),
-      el('button', { disabled: !dirty, onclick: () => { HUD.lay = JSON.parse(HUD.saved); drawHud(); renderHudSide(); } }, 'Discard changes'),
-      el('button', { disabled: !Object.keys(hudClean(HUD.lay)).length && HUD.saved === '{}', onclick: () => { HUD.lay = {}; drawHud(); renderHudSide(); } }, 'Game’s HUD')),
+      el('button', { disabled: !dirty, onclick: () => { HUD.lay = JSON.parse(HUD.saved); HUD.edges = JSON.parse(HUD.savedEdges); drawHud(); renderHudSide(); } }, 'Discard changes'),
+      el('button', { disabled: !Object.keys(hudClean(HUD.lay)).length && HUD.saved === '{}' && !Object.keys(HUD.edges).length, onclick: () => { HUD.lay = {}; HUD.edges = {}; drawHud(); renderHudSide(); } }, 'Game’s HUD')),
     el('p', { class: 'hint' }, 'Pixels on the 640 × 448 screen; the pods’ pieces move, scale and turn with their pod and can be changed on it as well. The pods still slide in at the start of a level. The mirror shows when you look back; it can only be moved (its side-to-side place snaps to even steps far from the left edge). The message bar and WRONG WAY move in 2-player games too (their size and turn are 1-player only); the rest is the 1-player HUD.'),
-    el('p', { class: 'hint' }, 'The pictures are the game’s (Proving Grounds 1, with your texture changes); the numbers are drawn in a stand-in font, close to where the game draws them. Saved changes go into the game when you build the disc. With a widescreen shape (Build page) the HUD keeps this look, narrowed to fit, with the pods at the screen edges.')));
+    el('p', { class: 'hint' }, 'The pictures are the game’s (Proving Grounds 1, with your texture changes); the numbers are drawn in a stand-in font, close to where the game draws them. Saved changes go into the game when you build the disc. With a widescreen shape (Build page) the HUD keeps this look, narrowed to fit: each piece keeps its distance to the screen edge or the centre (⇤ left edge, ↔ centre, ⇥ right edge; Auto picks the one nearest it; pick another under Wide screen for the selected piece). With Satcom’s screen shape set PCSX2’s Aspect Ratio to Stretch (PCSX2’s own widescreen patch only works on the unmodded game).')));
 }
 function hudSideValues() {
   for (const inp of $$('#hudSide input[data-hk]')) inp.value = hudOff(inp.dataset.hk)[+inp.dataset.hi];
 }
 
 async function saveHud() {
-  const r = await call('hud_set', hudClean(HUD.lay));
+  const r = await call('hud_set', hudClean(HUD.lay), HUD.edges);
   if (!r || r.error) return;
   HUD.lay = JSON.parse(JSON.stringify(r.layout)); HUD.saved = JSON.stringify(r.layout);
+  HUD.edges = { ...(r.edges || {}) }; HUD.savedEdges = JSON.stringify(HUD.edges);
   if (typeof uiSound === 'function') uiSound('FE_Confirm3');
   refreshState(); drawHud(); renderHudSide(); toast('HUD saved (it goes into the game when you build the disc)');
 }

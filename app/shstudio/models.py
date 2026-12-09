@@ -175,6 +175,33 @@ def _last_matrix(seg, lo, hi):
     return None, None
 
 
+_SHADER_TEX = re.compile(rb'vkDMATexture\x00([\x00-\xff])\x00\x00\x03([\x00-\xff]{4})')
+
+
+def uv_scroll(seg):
+    """Texture scrolls in a model's shaders (waterfalls, fountains, wheel blur): vkPS2Shader
+    data follows its vkDMATexture child's name (e). From entry version 0x4f a 10th settings
+    byte; past 0x3a, a byte 'texture matrix' at e+37/38, then u32 type, 16 f32 (the start
+    matrix) and 3 f32 rates: U and V per second and turns per second (degrees). The game
+    (vkPS2Shader::update, every frame) sets the matrix to (rateU t, rateV t) wrapped to
+    -1..1, turned by rateR t. -> {texture file name lower case: (u, v, r)}"""
+    out = {}
+    for m in _SHADER_TEX.finditer(seg):
+        ver = m.group(1)[0]
+        n = struct.unpack('<I', m.group(2))[0]
+        e = m.end() + n
+        if ver <= 0x3a or n > 200 or e + 120 > len(seg):
+            continue
+        o = e + (38 if ver >= 0x4f else 37)
+        if seg[o] != 1:
+            continue
+        r = struct.unpack_from('<3f', seg, o + 69)
+        if any(r) and all(abs(x) < 1e4 for x in r):
+            name = seg[m.end():e].rstrip(b'\0').decode('latin1').replace(chr(92), '/').split('/')[-1].lower()
+            out[name] = tuple(round(float(x), 4) for x in r)
+    return out
+
+
 def read_model(d, ob):
     """-> {'name', 'parts': [{'v','lens','tex','m'}], 'refs': [{'name','m','flags'}], 'textures': {name: (off,end)}}"""
     seg = d[ob.start:ob.end]

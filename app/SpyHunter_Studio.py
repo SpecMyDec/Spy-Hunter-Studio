@@ -6,7 +6,7 @@ import os
 import sys
 
 APP_NAME = 'Satcom'
-VERSION = '1.22.0'
+VERSION = '1.23.0'
 
 
 def app_dir():

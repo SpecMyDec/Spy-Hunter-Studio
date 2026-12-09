@@ -838,6 +838,118 @@ class Api(MediaMixin, UpdateMixin):
         return self.upgrade_get(code)
 
     # ------------------------------------------------------------ memory budget (membudget.py)
+    def _purge_plan(self, code, mp):
+        """What Purge would take out of the level (story or 2-player): models, animations
+        and texture sequences Satcom copied in (not in the shipped archive) that nothing
+        needs any more, and textures Satcom added that nothing names any more.
+        Needed: the vehicles of the AI / traffic types used (aitypes.type_pieces), the
+        models of the targets and SatComs placed, the player car copies (player.vk,
+        player2.vk ... the disguise loader reads), and everything the kept objects name (prop lists name
+        their models, models their debris, sequences their frames), repeated until nothing
+        new is kept. Shipped objects are never removed (the program may look them up).
+        -> (new D bytes, new XX bytes, report)"""
+        from . import aitypes, objlevel, vkstream
+        files = self._p.level_files(code, mp)
+        dpath = f'{code}/{"MP" if mp else ""}{code}D.PCK'
+        lpath = self._level_pck(code, mp)
+        dd, ld = self._p.read(dpath), self._p.read(lpath)
+        shipped_d, shipped_l = self._p.read(dpath, original=True), self._p.read(lpath, original=True)
+
+        def base(x):
+            return (x or '').replace(chr(92), '/').split('/')[-1].lower()
+
+        def fname(q):           # its file name (an animation's object name is a joint's, e.g. 'rotor')
+            b = base(q.path)
+            return b if b else (base(q.name) if '.' in base(q.name) else '')
+        dp, dtail = vkstream.split(dd)
+        ship_keys = {(q.cls, base(q.path)) for q in vkstream.split(shipped_d)[0]}
+        kinds = ('vkModel', 'vkJointAnimation', 'vkTextureSequence')
+        cand = {i for i, q in enumerate(dp) if q.cls in kinds and (q.cls, base(q.path)) not in ship_keys}
+        keep = set(range(len(dp))) - cand
+        # (not every name the program holds: its vehicle table names every vehicle model and
+        # each level's code names its own, which would keep a deleted enemy half-way)
+        from . import playercar
+        pnames = {n.lower() for pair in playercar.VEH_NAMES for n in pair}
+        keep |= {i for i in cand if base(dp[i].path) in pnames
+                 or any(base(dp[i].path).startswith(n[:-3] + '_') or base(dp[i].path).startswith(n[:-3] + '.')
+                        for n in pnames if n.endswith('.vk') and '_' not in n)}
+        elf_names = objlevel.names_in(self._p.read(ELF))
+        bt = aitypes.bot_types(self._p.read(ELF))
+        # names the program holds stay (the 2-player spy car's mp_interceptor.vk, spy_wheel.vk ...),
+        # except the vehicles, targets and SatComs: those stay only while the level uses them
+        stems = {aitypes._stem(r['model']).lower() for r in bt.values()}
+        stems |= {aitypes._stem(m).lower() for m in self._target_models().values()} | {'sat_comm'}
+
+        def governed(b):
+            return any(b.startswith(st) and b[len(st):len(st) + 1] in ('.', '_') or
+                       (b.startswith(st) and b[len(st):len(st) + 1].isdigit() and b.endswith('.vkanim')) for st in stems)
+        keep |= {i for i in cand if fname(dp[i]) in elf_names and not governed(fname(dp[i]))}
+        blocks = objtxt.parse(self._p.read_text(files['objects'])).blocks if files['objects'] else []
+        types = {b.get('Type') for b in blocks if b.kind == 'AI' and b.get('Type')}
+        if files['npc']:
+            types |= {r['type'] for r in tables.parse_npc(self._p.read_text(files['npc']))}
+        extra = [m for m in aitypes.weapon_models(self._p.read(ELF)) if 'laser' not in m.lower()]
+        for t in types:
+            if t in bt:
+                keep |= set(aitypes.type_pieces(dd, bt[t]['model'], () if t.startswith('NPC_') else extra))
+        for _t, model in self._models_for_blocks(blocks):
+            keep |= set(aitypes.type_pieces(dd, model))
+        # the spy car this level uses (Player car) and the vehicles of its stages
+        try:
+            pc = self.player_car_get(code)
+            files_car = playercar.CAR_MODELS.get(pc.get('effective'))
+            if files_car:
+                want = {files_car[0].lower(), files_car[2].lower()} | {f.lower() for f in files_car[1]}
+                keep |= {i for i in cand if fname(dp[i]) in want}
+            for v in pc.get('stages') or []:
+                if v in bt:
+                    keep |= set(aitypes.type_pieces(dd, bt[v]['model']))
+        except Exception:      # noqa: BLE001  (a custom level without a level number)
+            pass
+        while True:                     # whatever a kept object names stays too
+            named = set()
+            for i in keep:
+                named |= objlevel.names_in(dp[i].body)
+            more = {i for i in cand - keep if fname(dp[i]) and fname(dp[i]) in named}
+            if not more:
+                break
+            keep |= more
+        drop = sorted(cand - keep)
+        rep = {'models': [fname(dp[i]) or dp[i].cls for i in drop],
+               'model_kb': sum(len(dp[i].body) for i in drop) // 1024}
+        new_d = vkstream.join([q for i, q in enumerate(dp) if i not in set(drop)], dtail) if drop else dd
+        # textures Satcom added (not in the shipped archive) that no object of the level's two
+        # archives (after the purge) nor the program names
+        lp, ltail = vkstream.split(ld)
+        ship_tex = {base(q.name) for q in vkstream.split(shipped_l)[0] if q.cls == 'vkDMATexture'}
+        named = set(elf_names)
+        for q in vkstream.split(new_d)[0]:
+            named |= objlevel.names_in(q.body)
+        for q in lp:
+            if q.cls != 'vkDMATexture':
+                named |= objlevel.names_in(q.body)
+        named |= {'upgrade.rgba', objlevel.INVISIBLE}
+        tdrop = [i for i, q in enumerate(lp) if q.cls == 'vkDMATexture' and base(q.name) not in ship_tex
+                 and base(q.name) not in named]
+        rep['textures'] = [base(lp[i].name) for i in tdrop]
+        rep['texture_kb'] = sum(len(lp[i].body) for i in tdrop) // 1024
+        new_l = vkstream.join([q for i, q in enumerate(lp) if i not in set(tdrop)], ltail) if tdrop else ld
+        return new_d, new_l, rep
+
+    @safe
+    def level_purge(self, code, mp=False, apply=False):
+        """Take out what the level no longer uses (_purge_plan): apply=False only reports."""
+        new_d, new_l, rep = self._purge_plan(code, mp)
+        if apply and (rep['models'] or rep['textures']):
+            if rep['models']:
+                self._store_archive(f'{code}/{"MP" if mp else ""}{code}D.PCK', new_d)
+            if rep['textures']:
+                self._store_archive(self._level_pck(code, mp), new_l)
+            self._cat = {}
+            rep['done'] = True
+            rep['modded'] = self._p.modded_files()
+        return rep
+
     @safe
     def level_memory(self, code, mp=False):
         """Estimated game memory of the level as it is saved now (static + dynamic arenas)."""
@@ -904,6 +1016,7 @@ class Api(MediaMixin, UpdateMixin):
     def hud_get(self):
         from . import hud
         return {'layout': hud.normalize(self._p.settings.get('hud') or {}),
+                'edges': hud.normalize_edges(self._p.settings.get('hud_edges') or {}),
                 'pieces': [{'key': p['key'], 'label': p['label'], 'pod': p['pod']} for p in hud.PIECES],
                 'preview': [list(x) for x in hud.PREVIEW], 'text': [list(x) for x in hud.PREVIEW_TEXT],
                 'anchor': hud.ANCHOR, 'bar': hud.BAR, 'screen': hud.SCREEN, 'limit': hud.LIMIT,
@@ -912,14 +1025,19 @@ class Api(MediaMixin, UpdateMixin):
                 'pictures': self._hud_pictures()}
 
     @safe
-    def hud_set(self, layout=None):
-        """The HUD layout ({piece: [dx, dy]}; None = the game's), patched into the built disc."""
-        from . import hud
+    def hud_set(self, layout=None, edges=None):
+        """The HUD layout ({piece: [dx, dy]}; None = the game's) and the pieces' anchors on
+        wider screens ({piece: 'left' / 'centre' / 'right'}, left out = Auto), patched into
+        the built disc."""
+        from . import hud, widescreen
         lay = hud.normalize(layout or {})
+        ed = hud.normalize_edges(edges or {})
         orig = self._p.read(ELF, original=True)
         hud.patch(orig, orig, lay)          # checks the sites and the offsets now, not at build time
+        hud.patch(orig, orig, lay, widescreen.squeeze('32:9'), ed)   # and the widest screen's offsets
         self._p.set('hud', lay)
-        return {'ok': True, 'layout': lay}
+        self._p.set('hud_edges', ed)
+        return {'ok': True, 'layout': lay, 'edges': ed}
 
     # ------------------------------------------------------------ ISO backups (the last 5 builds)
     @safe
@@ -1556,22 +1674,57 @@ class Api(MediaMixin, UpdateMixin):
         return r
 
     @safe
-    def ai_delete(self, code, names):
+    def ai_delete(self, code, names, handover=False):
         """Delete road segments by name (with the links to them). Segments the game
-        program looks up for this level are skipped (the editor hands their names over)."""
+        program looks up for this level are skipped, or with handover=True deleted too:
+        each one's name goes to the nearest segment that stays (not itself needed), as the
+        AI lines editor does when you pick the segment by hand."""
         from . import aifile
         path = self._p.level_files(code, False)['ai']
         cur = aifile.parse(self._p.read(path))
         req = aifile.required_names(self._p.read(ELF, original=True), aifile.parse(self._p.read(path, original=True)), code)
         names = set(names)
-        skipped = sorted(n for n in names if n in req)
+        needed = sorted(n for n in names if n in req)
+        segs = aifile.to_client(cur, req)['segments']
+        handed = {}
+        if handover and needed:
+            def pts(sg):
+                P = [p for ln in sg['lanes'] for p in ln['points']]
+                return np.array(P, np.float64) if P else np.zeros((0, 3))
+            for n in needed:
+                gone = next((sg for sg in segs if sg['name'] == n), None)
+                cands = [sg for sg in segs if sg['name'] not in names and sg['name'] not in req
+                         and sg['name'] not in handed.values() and len(pts(sg))]
+                if gone is None or not cands:
+                    continue
+                G = pts(gone)
+                if not len(G):
+                    continue
+                def dist(sg):
+                    C = pts(sg)
+                    return float(np.min(((G[:, None, :2] - C[None, :, :2]) ** 2).sum(2)))
+                t = min(cands, key=dist)
+                handed[n] = t['name']
+        skipped = [n for n in needed if n not in handed]
         drop = names - set(skipped)
-        segs = [s for s in aifile.to_client(cur, req)['segments'] if s['name'] not in drop]
-        for s in segs:
-            s['next'] = [n for n in s['next'] if n not in drop]
-        r = self.ai_save(code, segs)
+        # the segment taking a name over: renamed, its lines rebuilt under that name, and the
+        # links that pointed at it follow (as ailines.js handOver does)
+        ren = {old: new for new, old in handed.items()}
+        out = []
+        for sg in segs:
+            if sg['name'] in drop:
+                continue
+            if sg['name'] in ren:
+                sg = dict(sg, name=ren[sg['name']], changed=True, required=True,
+                          rebound=len(sg['lanes']) == 1,
+                          lanes=[dict(ln, name='') for ln in sg['lanes']])
+            out.append(sg)
+        for sg in out:     # links to deleted segments go; links to a renamed one follow it
+            sg['next'] = list(dict.fromkeys(ren.get(n, n) for n in sg['next'] if n not in drop))
+        r = self.ai_save(code, out)
         if isinstance(r, dict) and not r.get('error'):
             r['deleted'], r['skipped'] = sorted(drop & {s['name'] for s in cur['segments']}), skipped
+            r['handed'] = [[n, t] for n, t in handed.items()]
         return r
 
     @safe
@@ -1915,6 +2068,7 @@ class Api(MediaMixin, UpdateMixin):
         if r is None:
             return None
         parts = []
+        scroll = models.uv_scroll(d[ob.start:ob.end])
         for p in r['parts']:
             M = np.asarray(p['m'], np.float64)
             P = np.c_[p['v']['p'].astype(np.float64), np.ones(len(p['v']))] @ M
@@ -1925,6 +2079,9 @@ class Api(MediaMixin, UpdateMixin):
                           'uv': base64.b64encode(np.ascontiguousarray(p['v']['uv'], '<f4').tobytes()).decode(),
                           'idx': base64.b64encode(np.array(models.strip_tris(p['lens']), '<u4').tobytes()).decode(),
                           'tex': typemodels.base(p['tex']).lower() if p['tex'] else ''})
+            sc = scroll.get(parts[-1]['tex'])
+            if sc:
+                parts[-1]['scroll'] = sc
         return {'parts': parts, 'refs': r['refs']}
 
     def _prop_instances(self, dpath, dd=None, ms=None):
@@ -2341,7 +2498,7 @@ class Api(MediaMixin, UpdateMixin):
                                  up='z' if o.get('up') == 'z' else 'y', scale=float(o.get('scale') or 1.0),
                                  auto_collision=bool(o.get('auto_collision', True)), mat_images=mat_images,
                                  step_slopes=bool(o.get('step_slopes')), step_height=float(o.get('step_height') or 1.5),
-                                 ref_archives=refs, keep_names=keep)
+                                 ref_archives=refs, keep_names=keep, max_tex=int(o.get('max_tex') or objlevel.MAX_TEX))
         if blend and mat_images is not None:
             rep['blend'] = os.path.basename(blend)
             rep['blend_textures'] = len({fn for fn, _im in mat_images.values()})

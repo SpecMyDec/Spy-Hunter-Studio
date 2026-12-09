@@ -179,9 +179,29 @@ function resize() {
   V.camera.updateProjectionMatrix();
 }
 
+/* a texture the game scrolls (vkPS2Shader rates: U, V per second, degrees per second):
+   its own copy, moved every frame in loop() like vkPS2Shader::update does */
+const SCROLLERS = [];
+function scrollTexture(t, rates) {
+  const c = t.clone(); c.needsUpdate = true;
+  c.userData.scroll = rates; c.center.set(0, 0);
+  SCROLLERS.push(c);
+  if (SCROLLERS.length > 400) SCROLLERS.splice(0, SCROLLERS.length - 400);
+  return c;
+}
+function runScrollers() {
+  const t = performance.now() / 1000;
+  const wrap = v => v - Math.trunc(v);
+  for (const c of SCROLLERS) {
+    const [u, v, r] = c.userData.scroll;
+    c.offset.set(wrap(u * t), wrap(v * t));
+    if (r) c.rotation = (r * t % 360) * Math.PI / 180;
+  }
+}
 function loop() {
   requestAnimationFrame(loop);
   if (!V.visible) return;
+  if (SCROLLERS.length) runScrollers();
   const dt = Math.min(0.1, V.clock.getDelta());
   fly(dt);
   if (V.dirtyMarkers) { V.dirtyMarkers = false; buildMarkers(); }
@@ -391,7 +411,8 @@ function makeTemplate(name, src) {
     geo.setIndex(new THREE.BufferAttribute(new Uint32Array(b64(p.idx)), 1));
     geo.computeVertexNormals();   // the stored s8 normals give random dark triangles
     geo.computeBoundingSphere();
-    const map = texture(src.textures[p.tex], 'm:' + p.tex);
+    let map = texture(src.textures[p.tex], 'm:' + p.tex);
+    if (map && p.scroll) map = scrollTexture(map, p.scroll);   // waterfalls, fountains: as the game moves them
     const mat = new THREE.MeshLambertMaterial({ map, color: map ? 0xffffff : 0xb0b8c0, side: THREE.DoubleSide,
       alphaTest: map && src.alpha[p.tex] ? 0.35 : 0 });
     if (/invisible/.test(p.tex)) { mat.transparent = true; mat.opacity = 0; mat.depthWrite = false; }
@@ -528,6 +549,18 @@ function setWaterHeight(bi, z) {
   V.waterDirty.add(bi); V.waterSel = bi;
   buildWater(); renderWorldTab();
 }
+/* delete a water area: every one of its cells off (the area stays in the file, empty; the
+   game draws nothing there and nothing floats on it). Undo and Save water as for painting. */
+function deleteWaterArea(bi) {
+  const w = V.waterData.bodies[bi];
+  if (!w.maskArr.some(c => c)) { toast(`Area ${bi + 1} has no water already`); return; }
+  if (!confirm(`Delete water area ${bi + 1} (${w.maskArr.reduce((a, c) => a + (c ? 1 : 0), 0)} cells)?\n\nIts water goes; Undo takes it back until you leave, and Save water keeps it.`)) return;
+  waterSnapshot();
+  w.maskArr = new Uint8Array(w.W * w.H);
+  V.waterDirty.add(bi); V.waterSel = bi;
+  buildWater(); renderWorldTab();
+  toast(`Water area ${bi + 1} emptied: Save water to keep it`);
+}
 function waterHeights() {
   const rows = V.waterData.bodies.map((w, bi) => {
     const inp = el('input', { type: 'number', step: 0.5, value: +w.m[14].toFixed(2), style: 'width:80px',
@@ -542,10 +575,12 @@ function waterHeights() {
       V.camera.position.set(c.x - r * 0.4, c.y - r * 0.4, c.z + r * 0.5); V.controls.target.copy(c); V.controls.update();
       V.waterSel = bi; renderWorldTab();
     } }, 'Show');
+    const empty = !w.maskArr || !w.maskArr.some(c => c);
+    const del = el('button', { class: 'small danger', disabled: empty, title: 'Delete this water area (all its cells off)', onclick: () => deleteWaterArea(bi) }, 'Delete');
     return el('div', { class: 'row gap', style: 'align-items:center' + (V.waterSel === bi ? ';font-weight:bold' : '') },
-      el('span', { class: 'small', style: 'min-width:90px' }, `Area ${bi + 1} (${w.W}×${w.H})`), inp, nudge(-1), nudge(1), look);
+      el('span', { class: 'small', style: 'min-width:90px' }, `Area ${bi + 1} (${w.W}×${w.H})` + (empty ? ' · empty' : '')), inp, nudge(-1), nudge(1), look, del);
   });
-  return el('div', { style: 'margin-top:8px' }, el('div', { class: 'small dim' }, 'Height of each area'), ...rows);
+  return el('div', { style: 'margin-top:8px' }, el('div', { class: 'small dim' }, 'Height of each area (Delete empties an area)'), ...rows);
 }
 function waterSnapshot() {
   // one undo step per stroke: every body's cells and which bodies were unsaved
@@ -1778,7 +1813,7 @@ function renderWorldTab() {
 }
 
 /* New level from a model: the slot's road and scenery replaced by an .obj */
-const NL = { up: 'y', scale: 1, auto_collision: true, step_slopes: false, step_height: 1.5, blend: '',
+const NL = { up: 'y', scale: 1, auto_collision: true, step_slopes: false, step_height: 1.5, blend: '', max_tex: 256,
              remove_props: true, remove_water: true, clear_objects: true, collision_obj: '', keep_objects: false };
 function newLevelSection() {
   const chk = (k, label, title) => {
@@ -1802,6 +1837,9 @@ function newLevelSection() {
       chk('step_slopes', 'Auto slopes on steps up to',
         'Adds invisible ramps over steps, curbs and low ledges so the car can drive up and down them instead of being stopped. Taller drops and cliffs stay walls.'),
       sh, el('span', { class: 'small dim' }, 'high')),
+    el('div', { class: 'row gap', style: 'margin-top:8px', title: 'Pictures bigger than this are made smaller. 512 looks sharper up close but takes 4 times the memory (watch the memory badge) and has no smaller copies for the distance, so fine patterns can shimmer far away; the game does not draw bigger textures. If the textures do not fit the memory set aside for them, the ones covering the least ground are made smaller again.' },
+      el('span', { class: 'small dim' }, 'Largest texture'),
+      seg([[256, '256 (default)'], [512, '512']], NL.max_tex, v => { NL.max_tex = v; renderWorldTab(); })),
     el('div', { class: 'small dim', style: 'margin-top:8px' }, 'Textures packed in a .blend'),
     el('div', { style: 'display:flex;align-items:center;gap:6px' },
       el('span', { class: 'small', style: 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', title: NL.blend || '' },

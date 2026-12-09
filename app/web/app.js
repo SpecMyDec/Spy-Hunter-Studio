@@ -469,11 +469,22 @@ async function deleteExtras() {
     const ai = window.V3D && V3D._V && V3D._V.ai && V3D._V.ai.A;
     if (ai && ai.dirty && !confirm('The AI lines editor (3D view) has unsaved changes; they are lost. Delete anyway?')) return;
     const needed = keys.filter(k => (extraOf({ type, key: k }) || {}).required);
-    if (!confirm(`Delete ${keys.length - needed.length} AI line${keys.length - needed.length === 1 ? '' : 's'} and the links to them?` +
-      (needed.length ? `\n\n${needed.length} of them the game needs (${needed.join(', ')}): those stay. Delete one of them on its own in the AI lines editor to hand its name to another segment.` : ''))) return;
-    const r = await call('ai_delete', LV.data.code, keys);
+    const others = keys.length - needed.length;
+    let handover = false;
+    if (needed.length) {
+      // the game looks these up by name: deleting one hands its name to the nearest segment that stays
+      const one = needed.length === 1;
+      handover = confirm(`${one ? needed[0] + ' is' : needed.length + ' of them (' + needed.join(', ') + ') are'} needed by the game: its program looks ${one ? 'it' : 'them'} up by name (start positions, scripted enemies...).\n\n` +
+        `OK = delete ${one ? 'it' : 'them'} too. ${one ? 'Its name is' : 'Each name is'} given to the nearest AI line that stays, so the level still loads (what the game put on the old line then uses that one).\n\n` +
+        `Cancel = keep ${one ? 'it' : 'them'}` + (others ? ` and delete only the other ${others}.` : '.'));
+      if (!handover && !others) return;
+    }
+    if (!handover && !confirm(`Delete ${others} AI line${others === 1 ? '' : 's'} and the links to them?`)) return;
+    const r = await call('ai_delete', LV.data.code, keys, handover);
     if (!r || r.error) return;
-    toast(`${r.deleted.length} AI line${r.deleted.length === 1 ? '' : 's'} deleted` + (r.skipped.length ? `, ${r.skipped.length} needed by the game kept` : ''));
+    toast(`${r.deleted.length} AI line${r.deleted.length === 1 ? '' : 's'} deleted` +
+      ((r.handed || []).length ? '; ' + r.handed.map(([n, t]) => `${t} is now ${n}`).join(', ') : '') +
+      (r.skipped.length ? `, ${r.skipped.length} needed by the game kept (no other line to take ${r.skipped.length === 1 ? 'its name' : 'their names'})` : ''));
     LV.data.splines = r.segments.flatMap(sg => sg.lanes.map(l => l.points)).concat(r.bank || []);
     if (window.V3D && V3D._V && V3D._V.ai && V3D._V.ai.A.code === LV.data.code) V3D._V.ai.load(LV.data.code, true);
   } else {
@@ -496,7 +507,7 @@ function renderExtraEditor(box) {
     box.append(el('div', { class: 'multibar' }, el('b', {}, `${LV.xmulti.size} ${what} selected`),
       el('button', { class: 'danger', onclick: deleteExtras }, 'Delete all (Del)'),
       el('span', { class: 'dim small' }, x.type === 'ai'
-        ? (needed ? `${needed} of them the game needs: those stay when you delete.` : 'Their links go with them.')
+        ? (needed ? `${needed} of them the game needs: Delete asks whether to give their names to the nearest lines that stay.` : 'Their links go with them.')
         : 'Ctrl+click adds or removes one, Shift+click selects everything listed between. In the 3D view they are picked too: G move / R rotate / Shift+S scale them together.')));
   }
   const go3d = async () => {
@@ -695,6 +706,7 @@ async function renderLevelSettings(force = false) {
         'Start with: the weapons selected when the level starts (only weapons this level has; change them in Weapons below). After the bike, a respawn or a weapons van, the game goes back to the oil slick as usual.' +
         (S.mission ? ' Every custom level shares these.' : ''))));
   }
+  box.append(purgeSection(sec));
   const upBox = el('div', {});
   box.append(upBox);
   renderUpgrade(upBox, code, sec);
@@ -739,6 +751,35 @@ async function renderLevelSettings(force = false) {
 }
 
 /* The upgrade shown when the mission is completed (upgrade.py): caption and picture. */
+/* Purge: models, animations and textures Satcom copied into the level that nothing uses
+   any more (deleted enemies, targets and props), taken out so the memory goes down again */
+function purgeSection(sec) {
+  const code = LV.data.code, mp = LV.data.mp;
+  const out = el('div', {});
+  const find = async () => {
+    if (LV.dirty) { toast('Save the level first: Purge looks at the saved level', true); return; }
+    const r = await call('level_purge', code, mp, false);
+    if (!r || r.error) return;
+    out.innerHTML = '';
+    if (!r.models.length && !r.textures.length) { out.append(el('p', { class: 'small dim' }, 'Nothing unused: everything Satcom copied into this level is still in use.')); return; }
+    const list = (t, xs) => xs.length ? el('p', { class: 'small' }, el('b', {}, t + ': '), xs.join(', ')) : null;
+    out.append(list(`${r.models.length} model${r.models.length === 1 ? '' : 's'} and animation${r.models.length === 1 ? '' : 's'} (${r.model_kb} KB)`, r.models),
+      list(`${r.textures.length} texture${r.textures.length === 1 ? '' : 's'} (${r.texture_kb} KB)`, r.textures),
+      el('button', { class: 'danger', onclick: async () => {
+        if (!confirm(`Take ${r.models.length + r.textures.length} unused things (${r.model_kb + r.texture_kb} KB) out of ${code}${mp ? ' (2-player)' : ''}?\n\nRevert level gives back the game's files; placing those enemies or props again copies them in again.`)) return;
+        const x = await call('level_purge', code, mp, true);
+        if (!x || x.error) return;
+        out.innerHTML = '';
+        out.append(el('p', { class: 'small' }, `Purged: ${x.models.length + x.textures.length} things, ${x.model_kb + x.texture_kb} KB.`));
+        uiSound('FE_Confirm3'); refreshState();
+        if (window.V3D && V3D.isVisible()) V3D.levelChanged();
+        toast(`Purged ${x.model_kb + x.texture_kb} KB from ${code}`);
+      } }, 'Purge them'));
+  };
+  return sec('Unused models and textures' + (mp ? ' (2-player)' : ''),
+    el('p', { class: 'hint' }, 'Enemies, targets and props from other levels are copied in when you place them (models, animations, textures), and stay when you delete them, so the memory badge keeps the higher number. Find unused lists what this level' + (mp ? '’s 2-player version' : '') + ' no longer needs; Purge takes it out. The game’s own models and textures are never taken out.'),
+    el('button', { onclick: find }, 'Find unused…'), out);
+}
 async function renderUpgrade(box, code, sec) {
   const r = await call('upgrade_get', code);
   if (!r || r.error || !r.available || !LV.data || LV.data.code !== code) return;

@@ -648,6 +648,59 @@ def main():
         # Voice gates: Type = the program's speech line id (48 = the one most levels use)
         _vn = api._voice_names()
         assert len(_vn) == 69 and _vn[48] == 'Rendezvous - approaching rendezvous location' and _vn[50].startswith('Road Blocks'), _vn[:3]
+        # waterfalls scroll their texture (vkPS2Shader rates), read for the 3D view
+        _e2 = api._p.read('EN2/EN2D.PCK', original=True)
+        _ob = models.models_in(_e2)['aqua_wf4.vk']
+        assert models.uv_scroll(_e2[_ob.start:_ob.end]) == {'waterfall05_overlay01.rgb': (0.0, 0.7, 0.0)}
+        # HUD on wide screens: the game's layout is unchanged; a piece moved to the other side
+        # keeps to the edge it is nearest (Auto), or to the one chosen
+        from shstudio import hud as _hud, widescreen as _ws
+        _s = _ws.squeeze('32:9')
+        assert _hud._squeezed({}, _s) == {'left': [-533, 0], 'right': [533, 0]}
+        _sq = _hud._squeezed({'speed': [-440, 230]}, _s)
+        assert _sq['speed'][0] == -440 + round(2 * (320 - 320 / _s)) and _hud.edge_of('speed', {'speed': [-440, 230]}) == 'left'
+        assert _hud._squeezed({'speed': [-440, 230]}, _s, {'speed': 'right'})['speed'] == [-440, 230]
+        assert _hud.patch(api._p.read('SLUS_200.56', original=True), api._p.read('SLUS_200.56', original=True),
+                          {'speed': [-440, 230]}, _s, {'speed': 'centre'})
+        # a model's textures may be 512: one level of 256 KB (the game draws no bigger one)
+        from shstudio import objlevel as _ol2
+        _t512 = _ol2._templates(api._p.read('PG1/PG1.PCK', original=True), 512)[(512, 512)]
+        _tb = vkstream.join([_t512], None)
+        _tt = texture.parse(_tb, next(o for o in vk.objects(_tb) if o.cls == 'vkDMATexture'), end=len(_tb))
+        assert (_tt.w, _tt.h, _tt.nlevels, _tt.levels[0][3]) == (512, 512, 1, 512 * 512)
+        assert (1024, 1024) not in _ol2._templates(api._p.read('PG1/PG1.PCK', original=True), 1024)
+        # AI lines: a segment the game needs can go when its name moves to the nearest one
+        from shstudio import aifile as _af
+        _ai0 = _af.parse(api._p.read('PAN2/PAN2.AI', original=True))
+        _rd = api.ai_delete('PAN2', ['ShTrackNode19'], True)
+        _ai1 = _af.parse(api._p.read('PAN2/PAN2.AI'))
+        _nm = [x['name'] for x in _ai1['segments']]
+        assert _rd['handed'] and 'ShTrackNode19' in _nm and _rd['handed'][0][1] not in _nm and len(_nm) == len(_ai0['segments']) - 1
+        assert all(n in _nm for v in _ai1['links'].values() for n in v)
+        api._p.write('PAN2/PAN2.AI', api._p.read('PAN2/PAN2.AI', original=True))
+        # Purge: an enemy, a target and a prop copied in, then deleted: everything they
+        # brought goes again (the archives come back to the shipped ones); the game's never
+        _p0 = api.level_purge('PAN2')                            # an earlier test's 18-wheeler, never placed
+        assert '18_wheeler.vk' in _p0['models'] and '18_wheeler.rgb' in _p0['textures'], _p0
+        for _f in ('PAN2/PAN2D.PCK', 'PAN2/PAN2.PCK'):
+            api._store_archive(_f, api._p.read(_f, original=True))
+        _p0 = api.level_purge('PAN2'); _p1 = api.level_purge('PG1')
+        assert _p0['models'] == [] and _p1['textures'] == [], (_p0, _p1, api._p.modded_files())
+        _ld = api.level_load('PAN2')
+        _sx, _sy, _sz = map(float, next(f[1] for b in _ld['blocks'] if b['kind'] == 'StartPos' for f in b['fields'] if f[0] == 'XYZ').split())
+        _add = [{'kind': 'Target', 'index': -1, 'fields': [['Type', 'IES_chopper_turb'], ['XYZ', f'{_sx} {_sy + 50} {_sz}'], ['Enabled', '1']]},
+                {'kind': 'AI', 'index': -1, 'fields': [['Type', 'Road_Lord'], ['XYZ', f'{_sx} {_sy + 80} {_sz}'], ['HPR', '0 0 0'], ['Enabled', '1']]}]
+        api.level_save('PAN2', False, _ld['blocks'] + _add, _ld['npc'])
+        _pr = api.prop_add('PAN2', False, 'EN2', 'aqua_wf4.vk', [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [_sx, _sy + 30, _sz, 1]])
+        assert api.level_purge('PAN2')['models'] == []          # all in use
+        api.level_save('PAN2', False, _ld['blocks'], _ld['npc'])
+        api.prop_delete_many('PAN2', False, [_pr['moff']])
+        _pu = api.level_purge('PAN2', False, True)
+        assert 'road_lord.vk' in _pu['models'] and 'ies_chopper_turbo.vkanim' in _pu['models'] and 'aqua_wf4.vk' in _pu['models'], _pu
+        assert api._p.read('PAN2/PAN2D.PCK') == api._p.read('PAN2/PAN2D.PCK', original=True)
+        assert api._p.read('PAN2/PAN2.PCK') == api._p.read('PAN2/PAN2.PCK', original=True)
+        for _f in ('PAN2/OBJECTS2.TXT', 'PAN2/NPC2.TXT'):
+            api._p.write(_f, api._p.read(_f, original=True))
         # memory estimate (membudget.py) close to the measured levels
         from shstudio import membudget as _mb
         _rd = lambda f: api._p.read(f, original=True)

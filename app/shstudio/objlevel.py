@@ -187,8 +187,9 @@ def _clone_texture(pieces, template, new_name, img, level_folder):
     return q
 
 
-def _templates(level_pck):
-    """The level's 256-colour textures by size: {(w, h): Piece}."""
+def _templates(level_pck, max_tex=None):
+    """The level's 256-colour textures by size: {(w, h): Piece}. Sides above 256 (no level
+    ships a square one) are made from the 256 one (_bigger_template) up to max_tex."""
     pcs, _ = vkstream.split(level_pck)
     ts, _bad = texture.textures(level_pck)
     by_name = {p.name: p for p in pcs if p.cls == 'vkDMATexture'}
@@ -196,10 +197,39 @@ def _templates(level_pck):
     for t in ts:
         if t.psm == 0x13 and t.w == t.h and t.w in (32, 64, 128, 256) and t.name in by_name:
             out.setdefault((t.w, t.h), by_name[t.name])
+    side = 512
+    while max_tex and side <= min(max_tex, TEX_SIDES[-1]) and (256, 256) in out:
+        out[(side, side)] = _bigger_template(out[(256, 256)], side)
+        side *= 2
     return out
 
 
+def _bigger_template(template, side):
+    """A square 8-bit texture of `side` made from a 256 x 256 one: the vkDMATexture is a
+    small header (width, height at +11), the palette, the mip count and the raw levels,
+    with no other sizes in it, so the header and the levels are just written bigger.
+    One level only (mip flag off): in PCSX2 the game drew a 512 x 512 texture of 256 KB but
+    not one with its smaller levels (341 KB) nor a 1024 one - the shipped levels' biggest
+    is 512 x 256 with levels (170 KB)."""
+    tmp = template.body
+    ob = next(o for o in vk.objects(vkstream.join([template], None)) if o.cls == 'vkDMATexture')
+    t = texture.parse(tmp, ob, end=len(tmp))
+    o0 = t.levels[0][2]
+    n = 1
+    tot, _sizes = texture._levels_size(side, side, 8, n)
+    head = bytearray(tmp[:o0])
+    struct.pack_into('<HH', head, ob.data_off + 11, side, side)
+    head[o0 - 1] = n
+    if n == 1:
+        head[ob.data_off + 18] = 0          # the mip flag (05 on mip-mapped textures, 00 on single ones)
+    q = vkstream.Piece()
+    q.cls, q.name, q.path, q.data_off = template.cls, template.name, template.path, template.data_off
+    q.body = bytes(head) + bytes(tot)
+    return q
+
+
 TEX_BUDGET = 3 * 1024 * 1024     # bytes of new textures (the PS2 has 32 MB for everything)
+TEX_SIDES = (256, 512)            # the largest side a model's texture may keep (256 = the shipped levels' largest square)
 RAMP = '__step_ramp__'            # pseudo material of the auto slopes
 INVISIBLE = 'invisible_walls.rgba'
 
@@ -329,7 +359,7 @@ def drop_old_textures(e, n_old, keep_names, new_names):
 
 def build(level_pck, obj_text, mtl_text, images, *, up='y', scale=1.0, auto_collision=True,
           level_folder='custom', progress=None, mat_images=None, step_slopes=False, step_height=1.5,
-          ref_archives=(), tex_budget=TEX_BUDGET, keep_names=None):
+          ref_archives=(), tex_budget=None, keep_names=None, max_tex=MAX_TEX):
     """Replace the level's world geometry with the model. images: {texture file basename
     (lower case): PIL image}; mat_images: {material: (name, PIL image)} taken from a
     .blend (they win over the .mtl's files). step_slopes: invisible slopes over steps up
@@ -373,7 +403,10 @@ def build(level_pck, obj_text, mtl_text, images, *, up='y', scale=1.0, auto_coll
         vkstream.copy_texture(e.pieces, src, INVISIBLE)
         have = set(vkstream.texture_names(e.pieces))
     # textures -> new vkDMATextures
-    temps = _templates(level_pck)
+    max_tex = max(32, min(int(max_tex or MAX_TEX), TEX_SIDES[-1]))
+    if tex_budget is None:            # bigger pictures get more room (twice the budget from 512)
+        tex_budget = TEX_BUDGET * (2 if max_tex > MAX_TEX else 1)
+    temps = _templates(level_pck, max_tex)
     if not temps:
         raise ValueError('This level has no 256-colour square texture to use as a template')
     tex_of_mat = {RAMP: INVISIBLE} if RAMP in tris_by_mat else {}
@@ -403,11 +436,11 @@ def build(level_pck, obj_text, mtl_text, images, *, up='y', scale=1.0, auto_coll
         usage[k] = usage.get(k, 0.0) + float(_tri_areas(P, tris_by_mat[mat]).sum())
     # sizes: as big as the picture (at most 256), then halved where they cover the least
     # ground until the new textures fit the memory budget
-    sizes = sorted(s for s in (32, 64, 128, 256) if (s, s) in temps)
+    sizes = sorted(s for s in (32, 64, 128, 256, 512) if (s, s) in temps)
 
     def fit(n):
         return max([s for s in sizes if s <= n] or [sizes[0]])
-    side = {k: fit(min(MAX_TEX, 1 << max(5, int(math.ceil(math.log2(max(im.size))))))) for k, im in imgs.items()}
+    side = {k: fit(min(max_tex, 1 << max(5, int(math.ceil(math.log2(max(im.size))))))) for k, im in imgs.items()}
     want = dict(side)
 
     def cost(n):

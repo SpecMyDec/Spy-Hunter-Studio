@@ -359,8 +359,9 @@ class Project:
             orig = self.read('SLUS_200.56', original=True)
             elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
             sq = widescreen.squeeze(aspect)
-            elf = hud.patch(elf, orig, lay, sq)
-            repl['SLUS_200.56'] = widescreen.patch(elf, orig, aspect, hud.slots_for(lay, sq))
+            ed = hud.normalize_edges(self.settings.get('hud_edges') or {})
+            elf = hud.patch(elf, orig, lay, sq, ed)
+            repl['SLUS_200.56'] = widescreen.patch(elf, orig, aspect, hud.slots_for(lay, sq, ed))
             if progress and lay:
                 progress(f'HUD layout: {", ".join(sorted(lay))} moved')
             if progress and aspect:

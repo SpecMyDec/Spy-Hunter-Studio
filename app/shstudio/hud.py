@@ -208,14 +208,14 @@ def _mul(m, n):
     return (a * A + b_ * D, a * B + b_ * E, a * C + b_ * F + c, d * A + e * D, d * B + e * E, d * C + e * F + f)
 
 
-def slots_for(layout, squeeze=1.0):
+def slots_for(layout, squeeze=1.0, edges=None):
     """The 2D patch's per-slot transforms (hud2d.SLOTS) for the scaled / rotated pieces, in
     the raw 640-space the game draws in (pods already at their squeezed places): {slot:
     (a, b, c, d, e, f, text sx, text sy, strip)}; {} when nothing is scaled or rotated."""
     lay = normalize(layout)
     if not any(len(v) >= 5 for v in lay.values()):
         return {}
-    raw = _squeezed(lay, squeeze) if squeeze < 1 else lay
+    raw = _squeezed(lay, squeeze, normalize_edges(edges)) if squeeze < 1 else lay
     z = [0, 0]
     anchor = {'left': (STOCK['LX'] + raw.get('left', z)[0], STOCK['LY'] + raw.get('left', z)[1]),
               'right': (STOCK['RX'] + raw.get('right', z)[0], STOCK['RY'] + raw.get('right', z)[1])}
@@ -280,28 +280,91 @@ def check(orig):
 SKIN_W = 256                                 # HUD_skin_top.rgba: the pods' frame width
 
 
-def _squeezed(lay, s):
-    """The layout in raw 640-space for a HUD the widescreen patch narrows by s about x = 320
-    (widescreen.py), so it looks on the wide screen as designed on 4:3: the left pod keeps
-    its distance from the left edge and the right pod from the right edge (both narrowed by
-    s, like everything else); offsets within the pods and of the free pieces stay as they
-    are (they are narrowed with the HUD)."""
-    z = [0, 0]
-    out = dict(lay)
-    L, R = lay.get('left', z), lay.get('right', z)
-    lx = STOCK['LX'] + L[0]                              # distance from the left edge (4:3)
-    out['left'] = [round(320 + lx - 320 / s) - STOCK['LX'], L[1]]
-    e = 640 - (STOCK['RX'] + R[0] + SKIN_W)              # right edge's distance from the right edge
-    out['right'] = [round(320 + 320 / s - e - SKIN_W) - STOCK['RX'], R[1]]
+EDGES = ('left', 'centre', 'right')         # what a piece keeps its distance to on a wider screen
+EDGE_KEYS = ['left', 'right', 'mirror', 'health', 'defensive', 'time', 'turbo', 'offensive', 'speed', 'message', 'wrongway']
+
+
+def normalize_edges(d):
+    """{key: 'left' / 'centre' / 'right'}; a key left out is Auto (the edge, or the centre,
+    nearest the piece on the 4:3 screen)."""
+    out = {}
+    for k, v in (d or {}).items():
+        if k not in EDGE_KEYS:
+            raise ValueError(f'unknown HUD piece {k}')
+        if v in EDGES:
+            out[k] = v
+        elif v not in (None, '', 'auto'):
+            raise ValueError(f'unknown HUD anchor {v}')
     return out
 
 
-def patch(elf, orig, layout, squeeze=1.0):
+def _box_centre_x(key, lay):
+    """x of a piece's (or a pod's / the mirror's) middle on the 4:3 screen, and the pod
+    scale its own offset is multiplied by."""
+    z = [0, 0]
+    if key in ('left', 'right'):
+        return STOCK['LX' if key == 'left' else 'RX'] + lay.get(key, z)[0] + POD_PIVOT[0], 1.0
+    if key == 'mirror':
+        return STOCK['MX'] + lay.get('mirror', z)[0] + SKIN_W / 2, 1.0
+    p = BY_KEY[key]
+    d = lay.get(key, z)
+    if not p['pod']:
+        return BAR_PIVOT[key][0] + d[0], 1.0
+    pod = p['pod']
+    psx = _xf(lay.get(pod, z))[0]
+    pivot = STOCK['LX' if pod == 'left' else 'RX'] + lay.get(pod, z)[0] + POD_PIVOT[0]
+    return pivot + (piece_centre(key)[0] + d[0] - POD_PIVOT[0]) * psx, psx
+
+
+def edge_of(key, lay, edges=None):
+    """The anchor a piece uses: its own choice, else Auto (left / right third of the 4:3
+    screen -> that edge, the middle third -> the centre)."""
+    e = (edges or {}).get(key)
+    if e in EDGES:
+        return e
+    c, _ = _box_centre_x(key, lay)
+    return 'left' if c < SCREEN[0] / 3 else 'right' if c > SCREEN[0] * 2 / 3 else 'centre'
+
+
+def _squeezed(lay, s, edges=None):
+    """The layout in raw 640-space for a HUD the widescreen patch narrows by s about x = 320
+    (widescreen.py), so it looks on the wide screen as designed on 4:3. Every piece keeps
+    its distance from the edge it is anchored to (edge_of: left / right edge, or the
+    centre), narrowed by s like everything else. Narrowing maps raw x to 320 + (x - 320) s,
+    so a middle at 4:3 x = C goes to raw C + 320 - 320/s (left), C - 320 + 320/s (right) or
+    C (centre), whatever the piece's size. Pod pieces ride on their pod, so a piece with
+    another anchor than its pod's is moved by the difference (divided by the pod's scale,
+    which its offset is multiplied by)."""
+    z = [0, 0]
+    k_ = 320 - 320 / s
+    shift = {'left': k_, 'centre': 0.0, 'right': -k_}
+    out = dict(lay)
+    for g in ('left', 'right', 'mirror'):
+        v = list(lay.get(g, z))
+        v[0] = v[0] + round(shift[edge_of(g, lay, edges)])
+        if g == 'mirror':
+            v[0] = lui_float(STOCK['MX'] + v[0]) - STOCK['MX']
+        if v[:2] != [0, 0] or len(v) > 2:
+            out[g] = v
+    for p in PIECES:
+        k = p['key']
+        want = shift[edge_of(k, lay, edges)]
+        has = shift[edge_of(p['pod'], lay, edges)] if p['pod'] else 0.0
+        if abs(want - has) < 0.5:
+            continue
+        _c, psx = _box_centre_x(k, lay)
+        v = list(lay.get(k, z))
+        v[0] = v[0] + round((want - has) / (psx or 1))
+        out[k] = v
+    return out
+
+
+def patch(elf, orig, layout, squeeze=1.0, edges=None):
     """elf with the layout (settings['hud']) applied; elf itself when it is the stock one.
-    squeeze < 1: the widescreen HUD (pods moved out to the edges, see _squeezed)."""
+    squeeze < 1: the widescreen HUD (each piece kept to its edge, see _squeezed)."""
     lay = normalize(layout)
     if squeeze < 1:
-        lay = _squeezed(lay, squeeze)
+        lay = _squeezed(lay, squeeze, normalize_edges(edges))
     if not lay:
         return elf
     check(orig)
