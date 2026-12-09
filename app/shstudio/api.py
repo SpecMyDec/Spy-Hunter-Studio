@@ -514,6 +514,7 @@ class Api(MediaMixin, UpdateMixin):
         # 2, a SatCom in a second-half level: sat_comm.vk is only in the first-half levels'
         # archives): their model (+ animation, textures, debris models) is copied in too, or
         # the target is never built / the level crashes
+        from . import chopperfix
         for t, model in sorted(set(models_needed or ())):
             if not model or aitypes.has_type(shipped_d, model):
                 continue
@@ -527,7 +528,9 @@ class Api(MediaMixin, UpdateMixin):
                     if not aitypes.has_type(sd, model):
                         continue
                     try:
-                        nd, nl, cop = aitypes.import_type(nd, nl, sd, self._p.read(f'{c}/{pre}{c}.PCK', original=True), model)
+                        # the gate chopper's rotor animation comes too (chopperfix.py loads it)
+                        ex = [chopperfix.HELI_ANIM_NAME] if model.lower() == 'ies_chopper_gate.vk' else []
+                        nd, nl, cop = aitypes.import_type(nd, nl, sd, self._p.read(f'{c}/{pre}{c}.PCK', original=True), model, ex)
                     except (aitypes.MissingSequence, KeyError):
                         continue
                     if cop:
@@ -1985,7 +1988,7 @@ class Api(MediaMixin, UpdateMixin):
         self._tex_images(d, ts, [m['textures'][0] for m in mats if m['textures']], imgs, alpha)
         return {'materials': mats, 'groups': groups, 'bounds': [lo.tolist(), hi.tolist()],
                 'nverts': int(sum(len(e.mesh(i).v) for i in range(len(e.ids)))), 'nmeshes': len(e.ids),
-                'textures': imgs, 'alpha': alpha, 'path': path, 'modded': self._p.is_modded(path),
+                'sun': self._level_sun(code, mp), 'textures': imgs, 'alpha': alpha, 'path': path, 'modded': self._p.is_modded(path),
                 'surfaces': {str(k): v for k, v in leveledit.SURFACES.items()},
                 'undo': len(e.undo), 'redo': len(e.redo),
                 'size': len(d), 'orig_size': self._orig_size(path)}
@@ -1997,6 +2000,14 @@ class Api(MediaMixin, UpdateMixin):
         return ent.size if ent else len(self._p.read(path, original=True))
 
     @safe
+    def _level_sun(self, code, mp=False):
+        """The level's sun (levelmods.sun_get of its D archive), or None."""
+        from . import levelmods
+        try:
+            return levelmods.sun_get(self._p.read(f'{code}/{"MP" if mp else ""}{code}D.PCK'))
+        except (ValueError, FileNotFoundError, KeyError):
+            return None
+
     def world_edit(self, code, mp, op, args):
         """One editing operation on the level geometry; the archive is saved."""
         path = self._level_pck(code, mp)
@@ -2027,6 +2038,8 @@ class Api(MediaMixin, UpdateMixin):
                                bool(a.get('collide', True)))
         elif op == 'rebuild':
             nd = e.rebuild_collision()
+        elif op == 'sun_light':
+            nd = e.sun_light(self._level_sun(code, mp), ids or None)
         elif op == 'undo':
             nd = e.do_undo()
         elif op == 'redo':
@@ -2498,7 +2511,8 @@ class Api(MediaMixin, UpdateMixin):
                                  up='z' if o.get('up') == 'z' else 'y', scale=float(o.get('scale') or 1.0),
                                  auto_collision=bool(o.get('auto_collision', True)), mat_images=mat_images,
                                  step_slopes=bool(o.get('step_slopes')), step_height=float(o.get('step_height') or 1.5),
-                                 ref_archives=refs, keep_names=keep, max_tex=int(o.get('max_tex') or objlevel.MAX_TEX))
+                                 ref_archives=refs, keep_names=keep, max_tex=int(o.get('max_tex') or objlevel.MAX_TEX),
+                                 sun=self._level_sun(code, mp) if o.get('sun_light', True) else None)
         if blend and mat_images is not None:
             rep['blend'] = os.path.basename(blend)
             rep['blend_textures'] = len({fn for fn, _im in mat_images.values()})

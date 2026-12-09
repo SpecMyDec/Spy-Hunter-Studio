@@ -204,6 +204,37 @@ def normalize_archive(data):
     return vkstream.join(pieces, tail)
 
 
+SUN_SCALE = 88          # vertex colour of a face lit by ambient + diffuse 1.0 (128 = the texture as it is)
+
+
+def sun_colours(normals, sun, scale=SUN_SCALE):
+    """Vertex colours (n x 3 bytes) for unit normals lit by the level's sun (levelmods.sun_get:
+    direction points from the sun down to the ground, so a face is lit by -N.direction;
+    the shipped levels' baked colours follow the same sign): ambient + diffuse x lit."""
+    N = np.asarray(normals, np.float64)
+    L = np.asarray(sun.get('direction') or (0, 0, -1), np.float64)
+    L = L / (np.linalg.norm(L) or 1.0)
+    lit = np.clip(-(N @ L), 0.0, 1.0)[:, None]
+    f = np.asarray(sun.get('ambient') or (0.5, 0.5, 0.5), np.float64)[None, :] + \
+        np.asarray(sun.get('diffuse') or (0.8, 0.8, 0.8), np.float64)[None, :] * lit
+    return np.clip(np.round(f * scale), 0, 255).astype(np.uint8)
+
+
+def vertex_normals(P, lens):
+    """Smooth normals of a strip mesh (faces in the strips' alternating order, area-weighted)."""
+    from . import world
+    P = np.asarray(P, np.float64)
+    N = np.zeros_like(P)
+    idx = np.array(world.strip_indices(lens), np.int64).reshape(-1, 3)
+    if len(idx):
+        fn = np.cross(P[idx[:, 1]] - P[idx[:, 0]], P[idx[:, 2]] - P[idx[:, 0]])
+        for k in range(3):
+            np.add.at(N, idx[:, k], fn)
+    n = np.linalg.norm(N, axis=1, keepdims=True)
+    N = np.where(n > 1e-12, N / np.maximum(n, 1e-12), np.array([0.0, 0.0, 1.0]))
+    return N
+
+
 class LevelEdit:
     def __init__(self, data):
         self.undo, self.redo = [], []
@@ -285,6 +316,17 @@ class LevelEdit:
             m.v['p'] = P[:, :3]
             m.tag = True
             self.track.mark(gi)
+        return self._commit()
+
+    def sun_light(self, sun, ids=None):
+        """The scenery's vertex colours from the level's sun (the game draws the level with
+        its vertex colours; only models are lit by the sun as they move): every mesh, or
+        those of ids. Its alpha is kept."""
+        for i in (range(len(self.ids)) if ids is None else ids):
+            m = self.mesh(i)
+            if not len(m.v):
+                continue
+            m.v['c'][:, :3] = sun_colours(vertex_normals(m.v['p'], m.lens), sun)
         return self._commit()
 
     def rebuild_collision(self):

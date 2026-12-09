@@ -18,7 +18,8 @@ road and scenery (the vkTrack in XX.PCK) are replaced by the model.
   through. Their triangles still go in the collision trees like the shipped levels'
   drive-through materials: a group with no collision triangles at all crashes the game
   (vkDMAGeom::intersect reads its empty tree).
-* vertex colours: a soft light from the face normals, like baked props
+* vertex colours: the level's sun on the faces (ambient + diffuse where they face it), or
+  without a sun a soft light from the face normals, like baked props
 * coordinates: OBJ files from Blender are Y-up by default (up='y'); the Studio's own OBJ
   export is Z-up (up='z')
 """
@@ -359,7 +360,7 @@ def drop_old_textures(e, n_old, keep_names, new_names):
 
 def build(level_pck, obj_text, mtl_text, images, *, up='y', scale=1.0, auto_collision=True,
           level_folder='custom', progress=None, mat_images=None, step_slopes=False, step_height=1.5,
-          ref_archives=(), tex_budget=None, keep_names=None, max_tex=MAX_TEX):
+          ref_archives=(), tex_budget=None, keep_names=None, max_tex=MAX_TEX, sun=None):
     """Replace the level's world geometry with the model. images: {texture file basename
     (lower case): PIL image}; mat_images: {material: (name, PIL image)} taken from a
     .blend (they win over the .mtl's files). step_slopes: invisible slopes over steps up
@@ -530,9 +531,12 @@ def build(level_pck, obj_text, mtl_text, images, *, up='y', scale=1.0, auto_coll
             a, b, c = pts[0::3], pts[1::3], pts[2::3]
             fn = np.cross(b - a, c - a)
             fn /= np.maximum(np.linalg.norm(fn, axis=1, keepdims=True), 1e-9)
-            shade = np.clip(0.55 + 0.45 * np.abs(fn[:, 2]), 0.35, 1.0)
-            col = (np.repeat(shade, 3)[:, None] * 0x80).astype(np.uint8)
-            v['c'][:, :3] = col
+            if sun:                              # lit by the level's sun (leveledit.sun_colours)
+                v['c'][:, :3] = np.repeat(leveledit.sun_colours(fn, sun), 3, axis=0)
+            else:
+                shade = np.clip(0.55 + 0.45 * np.abs(fn[:, 2]), 0.35, 1.0)
+                col = (np.repeat(shade, 3)[:, None] * 0x80).astype(np.uint8)
+                v['c'][:, :3] = col
             v['c'][:, 3] = 0x80
             # every triangle stays in the collision tree, as in the shipped levels (a group
             # without any crashes the game's ray tests); not-solid = surface -1 above

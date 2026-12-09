@@ -366,6 +366,22 @@ class Project:
                 progress(f'HUD layout: {", ".join(sorted(lay))} moved')
             if progress and aspect:
                 progress(f'Screen shape {aspect}: set PCSX2 Aspect Ratio to Stretch')
+        # the IES choppers (turbo gate, no collision) in any level: chopperfix.py, when a
+        # level's objects place one
+        from . import chopperfix
+        texts = []
+        for f in self.modded_files():
+            if f.upper().split('/')[-1].startswith(('OBJECTS', 'MPOBJS')) and f.upper().endswith('.TXT'):
+                try:
+                    texts.append(self.read_text(f))
+                except (OSError, FileNotFoundError):
+                    pass
+        if chopperfix.needed(texts):
+            orig = self.read('SLUS_200.56', original=True)
+            elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
+            repl['SLUS_200.56'] = chopperfix.patch(elf, orig)
+            if progress:
+                progress('IES choppers: turbo gate and no collision in every level')
         am = self.audio_mods()
         if am:
             from . import audio

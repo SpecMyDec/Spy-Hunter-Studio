@@ -641,6 +641,7 @@ async function renderLevelSettings(force = false) {
     const ratio = Math.max(...sun.diffuse, 1e-6);
     const spec = sun.specular.map(v => v * (+dS.value / ratio));
     await apply('level_sun_set', { direction: dir, diffuse: diff, specular: spec, ambient: fromHex(aIn.value).map(v => v * +aS.value) });
+    if (window.V3D && V3D.isVisible()) V3D.levelChanged();     // models lit by the new sun
     toast('Sun light saved');
   };
   [dIn, dS, aIn, aS, hS, eS].forEach(i => { i.onchange = saveSun; });
@@ -648,7 +649,7 @@ async function renderLevelSettings(force = false) {
   box.append(sec('Sun light',
     lab('Sun colour', dIn), lab('Sun strength', dS, vD), lab('Shade colour', aIn), lab('Shade strength', aS, vA),
     lab('Sun from (compass)', hS, vH), lab('Sun height', eS, vE),
-    el('div', { class: 'row gap' }, el('button', { disabled: !sunMod, onclick: async () => { await apply('level_sun_set', null); toast('Sun back to the game\u2019s'); } }, 'Game default')),
+    el('div', { class: 'row gap' }, el('button', { disabled: !sunMod, onclick: async () => { await apply('level_sun_set', null); if (window.V3D && V3D.isVisible()) V3D.levelChanged(); toast('Sun back to the game\u2019s'); } }, 'Game default')),
     el('p', { class: 'hint' }, 'Lights the cars, props and targets. The road and buildings have their lighting baked into their vertex colours, so the sun does not change them. Shade = the light on the sides facing away from the sun. Strength above 1 may wash colours out.')));
 
   // draw distance and sky turn (leveldraw.py)
@@ -874,6 +875,7 @@ function blockColor(b) {
   return KIND_COLORS[b.kind] || '#aaa';
 }
 function getField(b, k) { const f = b.fields.find(f => f[0] === k); return f ? f[1] : null; }
+function setField(b, k, v) { const f = b.fields.find(f => f[0] === k); if (f) f[1] = v; else b.fields.splice(Math.max(0, b.fields.findIndex(f => f[0] === 'Enabled')), 0, [k, v]); b.fields = gameOrder(b.kind, b.fields); }
 function parseXYZ(s) {
   if (!s) return null;
   const v = s.trim().split(/\s+/).map(Number);
@@ -1024,6 +1026,7 @@ function renderEditor() {
     Splash: 'A water splash at XYZ: Radius is its size, Depth how deep under the surface it starts, Delay the seconds before it plays.',
   };
   if (KIND_HINT[b.kind]) box.append(el('p', { class: 'hint' }, KIND_HINT[b.kind]));
+  if (b.kind === 'Target' && /^IES_chopper_(turb|gate)$/.test(tcur || '')) box.append(chopperHelp(b, tcur));
   // type not used in this level -> warn
   const t = getField(b, 'Type');
   if (t && b.kind !== 'AI' && b.kind !== 'Target' && b.kind !== 'Voice' && b.kind !== 'Reverb' && LV.data.level_types[b.kind] && !LV.data.level_types[b.kind].includes(t))
@@ -1212,6 +1215,54 @@ function gateAcross(x, y, dz = 0) {
   if (p) { dx = q[0] - p[0]; dy = q[1] - p[1]; z = p[2]; }
   const n = Math.hypot(dx, dy) || 1, nx = -dy / n * GATE_HALF, ny = dx / n * GATE_HALF;
   return [[x + nx, y + ny, z + dz], [x - nx, y - ny, z + dz]];
+}
+/* The IES choppers (chopperfix.py, research of the shipped ones): they hover about 9 units over
+   the road on the AI line, facing the oncoming car. The turbo chopper's gate gives full turbo
+   when you drive through it. The gate chopper puts its gate out when you drive through a
+   Waypoint 65-95 units in front of it whose Objective is the chopper's minus 50 (150-179). */
+const CHOPPER_HOVER = 9.3, CHOPPER_WP_AHEAD = 75;
+function chopperHelp(b, type) {
+  const turbo = type === 'IES_chopper_turb';
+  const objOf = x => parseInt(getField(x, 'Objective') ?? '', 10);
+  const wpFor = o => LV.blocks.find(x => x.kind === 'Waypoint' && objOf(x) === o - 50);
+  const o = objOf(b);
+  const paired = !turbo && o >= 150 && o <= 179 && wpFor(o);
+  const over = async () => {
+    const p = parseXYZ(getField(b, 'XYZ')); if (!p) return;
+    const r = await call('ai_snap', LV.data.code, p[0], p[1], p[2] || 0);
+    if (!r || r.error) return;
+    setField(b, 'XYZ', [r.xyz[0], r.xyz[1], r.xyz[2] + CHOPPER_HOVER].map(fmt6).join(' '));
+    setField(b, 'HPR', [((r.h + 360) % 360) - 180, 0, 0].map(fmt6).join(' '));   // facing the oncoming car
+    changed(); renderEditor(); toast(`Over the road on ${r.segment}, facing the oncoming cars`);
+  };
+  const addGate = async () => {
+    const p = parseXYZ(getField(b, 'XYZ')); if (!p) return;
+    const used = new Set(LV.blocks.map(objOf).filter(n => !isNaN(n)));
+    let obj = o >= 150 && o <= 179 && !wpFor(o) ? o : null;
+    for (let n = 150; obj === null && n <= 179; n++) if (!used.has(n) && !used.has(n - 50)) obj = n;
+    if (obj === null) { toast('No free gate number (150-179) left in this level', true); return; }
+    const h = (+(getField(b, 'HPR') || '0').split(/\s+/)[0]) * Math.PI / 180;
+    const fx = -Math.sin(h), fy = Math.cos(h);                 // the way the chopper faces
+    const c = [p[0] + fx * CHOPPER_WP_AHEAD, p[1] + fy * CHOPPER_WP_AHEAD];
+    const r = await call('ai_snap', LV.data.code, c[0], c[1], (p[2] || 0) - CHOPPER_HOVER);
+    const z = (r && !r.error ? r.xyz[2] : (p[2] || 0) - CHOPPER_HOVER) - 1;
+    const half = 12, L = [c[0] - fy * half, c[1] + fx * half, z], R = [c[0] + fy * half, c[1] - fx * half, z];
+    setField(b, 'Objective', String(obj));
+    const w = { kind: 'Waypoint', index: -1, pre: '\n', fields: [['LeftXYZ', L.map(fmt6).join(' ')], ['RightXYZ', R.map(fmt6).join(' ')],
+      ['Objective', String(obj - 50)], ['Height', '8.000000'], ['Enabled', '1']] };
+    let at = -1; LV.blocks.forEach((x, i) => { if (x.kind === 'Waypoint') at = i; });
+    LV.blocks.splice((at < 0 ? LV.blocks.length - 1 : at) + 1, 0, w);
+    LV.hidden.delete('Waypoint'); setLevelFiltersUI(); renumber(); changed(); renderEditor();
+    toast(`Gate ${obj} with its Waypoint ${obj - 50} ${CHOPPER_WP_AHEAD} units in front: drive through the Waypoint to open the gate`);
+  };
+  return el('div', { class: 'wsec' }, el('h4', {}, turbo ? 'Turbo chopper' : 'Gate chopper'),
+    el('p', { class: 'hint' }, turbo
+      ? 'Drive through the gate hanging under it for full turbo (in every level since Satcom 1.24; the chopper is not solid). It has to hover over the road, about 9 units up, facing the oncoming cars.'
+      : 'Its gate comes out when you drive through a Waypoint in front of it whose Objective is this chopper’s minus 50 (the chopper takes 150-179). The chopper is not solid (Satcom 1.24). It hovers about 9 units over the road, facing the oncoming cars.' +
+        (paired ? ` Its Waypoint is ${o - 50}.` : ' It has no Waypoint yet.')),
+    el('div', { class: 'row gap' },
+      el('button', { onclick: over, title: 'Onto the nearest AI line, about 9 units up, facing the oncoming cars' }, 'Put it over the road'),
+      turbo || paired ? null : el('button', { class: 'primary', onclick: addGate, title: 'Gives it a free gate number and adds the Waypoint in front of it' }, 'Add its gate trigger')));
 }
 function nearestTrackZ(x, y) {
   let best = 1e18, z = 0;

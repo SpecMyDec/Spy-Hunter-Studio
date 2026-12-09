@@ -18,7 +18,7 @@ import numpy as np
 from . import vk
 
 HDR = re.compile(rb'(vk[A-Z][A-Za-z0-9]+)\x00.\x00\x00\x03', re.S)
-PARENTS = {'vkModel', 'vkGroup', 'vkTransform', 'vkRangeSwitch', 'vkGeom', 'vkPS2TriStrips',
+PARENTS = {'vkModel', 'vkAnimationNode', 'vkGroup', 'vkTransform', 'vkRangeSwitch', 'vkGeom', 'vkPS2TriStrips',
            'vkPS2Shader', 'vkPS2MPShader', 'vkSwitch', 'vkLOD'}
 VTX = np.dtype([('p', '<f4', 3), ('n', 'i1', 4), ('uv', '<f4', 2)])
 
@@ -49,6 +49,8 @@ def parse_tree(seg):
 
     def name_at(off, cls):
         base = off + len(cls) + 1 + 4
+        if cls == 'vkDMATexture' and u32(base) == 0:
+            return ''               # an unnamed texture holding a texture sequence (the IES choppers' gates)
         for o in range(base, base + 32):
             ln = u32(o)
             if 2 < ln < 200 and seg[o + 4 + ln - 1:o + 4 + ln] == b'\0':
@@ -84,6 +86,12 @@ def parse_tree(seg):
 
     def allowed(parent, child):
         pc, cc = parent.cls, child.cls
+        # a shader's texture may be an unnamed vkDMATexture holding a vkTextureSequence,
+        # which holds its frames (IES_chopper_gate.vk / IES_chopper_turbo.vk)
+        if pc == 'vkDMATexture':
+            return cc == 'vkTextureSequence'
+        if pc == 'vkTextureSequence':
+            return cc == 'vkDMATexture'
         if pc in TEXTURES:
             return False
         if pc in SHADERS:
@@ -118,6 +126,10 @@ def parse_tree(seg):
         elif nx is not None and nx.id == n.id + 1 and nx.off - n.off < 400:
             if n.cls == 'vkPS2Shader':
                 cnt = seg[nx.off - 9]
+            elif n.cls == 'vkDMATexture' and nx.cls == 'vkTextureSequence':
+                cnt = seg[nx.off - 9]           # u8, like a shader's
+            elif n.cls == 'vkTextureSequence' and nx.cls == 'vkDMATexture':
+                cnt = u32(nx.off - 12)          # its frames
             elif n.cls in PARENTS:
                 cnt = u32(nx.off - 12)
         if n.cls == 'vkModel' and k == 0 and cnt <= 0:
@@ -223,6 +235,10 @@ def read_model(d, ob):
         if sh is None:
             return None
         tx = byid.get(sh.ref)
+        if tx is not None and tx.cls == 'vkDMATexture' and not tx.name:
+            # a texture sequence: drawn with its first frame
+            seq = next((k for k in tx.kids if k.cls == 'vkTextureSequence'), None)
+            tx = next((k for k in seq.kids if k.cls == 'vkDMATexture'), None) if seq else None
         return tx.name if tx is not None and tx.cls == 'vkDMATexture' and tx.name else None
 
     def own_matrix(n, anc):

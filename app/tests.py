@@ -648,6 +648,39 @@ def main():
         # Voice gates: Type = the program's speech line id (48 = the one most levels use)
         _vn = api._voice_names()
         assert len(_vn) == 69 and _vn[48] == 'Rendezvous - approaching rendezvous location' and _vn[50].startswith('Road Blocks'), _vn[:3]
+        # the IES choppers in any level (chopperfix.py): the patch fits its cave, hooks the two
+        # sites, and is built in only when a level places one; the gate chopper brings its rotor
+        # animation along
+        from shstudio import chopperfix as _cf
+        _oe = api._p.read('SLUS_200.56', original=True)
+        _pe = _cf.patch(_oe, _oe)
+        _cc, _cl = _cf._code()
+        assert len(_cc) <= _cf.CAVE_SIZE and struct.unpack_from('<I', _pe, _cf.INIT_SITE - 0xFF000)[0] == (2 << 26) | (_cl['init'] >> 2)
+        assert struct.unpack_from('<2I', _pe, _cf.OC_SITE - 0xFF000) == ((2 << 26) | (_cl['oc'] >> 2), 0)
+        assert _cf.needed(['Target 3 {\n  Type IES_chopper_turb\n']) and not _cf.needed(['Target 3 {\n  Type Yellow_Bouy\n'])
+        _ldg = api.level_load('PAN2')
+        api.level_save('PAN2', False, _ldg['blocks'] + [{'kind': 'Target', 'index': -1, 'fields': [['Type', 'IES_chopper_gate'],
+                       ['XYZ', '0 0 0'], ['HPR', '0 0 0'], ['Objective', '150'], ['Enabled', '1']]}], _ldg['npc'])
+        assert b'attack_helicopter.vkanim' in api._p.read('PAN2/PAN2D.PCK')
+        for _f in ('PAN2/OBJECTS2.TXT', 'PAN2/NPC2.TXT'):
+            api._p.write(_f, api._p.read(_f, original=True))
+        for _f in ('PAN2/PAN2D.PCK', 'PAN2/PAN2.PCK'):
+            api._store_archive(_f, api._p.read(_f, original=True))
+        # models whose shader texture is a texture sequence (the IES choppers' gates) or that
+        # start with a vkAnimationNode are read whole
+        for _arc, _mn, _np in (('KW2/KW2D.PCK', 'IES_chopper_gate.vk', 10), ('PG1/MPPG1D.PCK', 'IES_chopper_turbo.vk', 4)):
+            _dm = api._p.read(_arc, original=True)
+            _rm = models.read_model(_dm, models.models_in(_dm)[_mn])
+            assert len(_rm['parts']) == _np and all(_q['tex'] for _q in _rm['parts']), (_mn, len(_rm['parts']))
+        # the sun on the scenery: lit faces face against its direction (the shipped levels'
+        # baked colours follow that sign); lighting a level twice gives the same bytes
+        from shstudio import levelmods as _lm
+        _sun = _lm.sun_get(api._p.read('PG1/PG1D.PCK', original=True))
+        _up, _down = leveledit.sun_colours([[0, 0, 1], [0, 0, -1]], _sun)
+        assert _up.sum() > _down.sum() and tuple(_down) == tuple(round(a * leveledit.SUN_SCALE) for a in _sun['ambient'])
+        _le = leveledit.LevelEdit(api._p.read('PG1/PG1.PCK', original=True))
+        _l1 = _le.sun_light(_sun)
+        assert _l1 != api._p.read('PG1/PG1.PCK', original=True) and leveledit.LevelEdit(_l1).sun_light(_sun) == _l1
         # waterfalls scroll their texture (vkPS2Shader rates), read for the 3D view
         _e2 = api._p.read('EN2/EN2D.PCK', original=True)
         _ob = models.models_in(_e2)['aqua_wf4.vk']
@@ -680,8 +713,8 @@ def main():
         api._p.write('PAN2/PAN2.AI', api._p.read('PAN2/PAN2.AI', original=True))
         # Purge: an enemy, a target and a prop copied in, then deleted: everything they
         # brought goes again (the archives come back to the shipped ones); the game's never
-        _p0 = api.level_purge('PAN2')                            # an earlier test's 18-wheeler, never placed
-        assert '18_wheeler.vk' in _p0['models'] and '18_wheeler.rgb' in _p0['textures'], _p0
+        _p0 = api.level_purge('PAN2')                            # an earlier test's leftovers (an 18-wheeler), never placed
+        assert all(m not in _p0['models'] for m in ('interceptor2.vk', 'pan2_ext.vk')), _p0
         for _f in ('PAN2/PAN2D.PCK', 'PAN2/PAN2.PCK'):
             api._store_archive(_f, api._p.read(_f, original=True))
         _p0 = api.level_purge('PAN2'); _p1 = api.level_purge('PG1')

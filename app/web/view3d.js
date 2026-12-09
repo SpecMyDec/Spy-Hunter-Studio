@@ -46,8 +46,8 @@ function init() {
   V.renderer = r;
   V.scene = new THREE.Scene();
   V.scene.fog = new THREE.Fog(0x6f8fb0, 1500, 6000);
-  V.scene.add(new THREE.AmbientLight(0xffffff, 1.6));
-  const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(0.4, -0.6, 1); V.scene.add(sun);
+  V.ambient = new THREE.AmbientLight(0xffffff, 1.6); V.scene.add(V.ambient);
+  V.sunLight = new THREE.DirectionalLight(0xffffff, 1.6); V.sunLight.position.set(0.4, -0.6, 1); V.scene.add(V.sunLight);
   V.camera = new THREE.PerspectiveCamera(60, 1, 0.5, 20000);
   V.camera.up.set(0, 0, 1);
   V.camera.position.set(0, -300, 200);
@@ -387,6 +387,19 @@ function buildWorld(d) {
   }
   V.data = d;
   delete V.data.groups;
+  applySun(d.sun);
+}
+/* models (vehicles, targets, props) lit like the game lights them: the level's sun (Level
+   tab > Sun): ambient + diffuse x (facing the sun); its direction points from the sun to the
+   ground. The scenery is drawn with its own vertex colours, as in the game. */
+function applySun(sun) {
+  if (!V.ambient) return;
+  if (!sun) { V.ambient.color.setRGB(1, 1, 1); V.ambient.intensity = 1.6; V.sunLight.color.setRGB(1, 1, 1); V.sunLight.intensity = 1.6; V.sunLight.position.set(0.4, -0.6, 1); return; }
+  const k = Math.PI;      // three.js's Lambert divides light by pi
+  V.ambient.color.setRGB(...sun.ambient); V.ambient.intensity = k;
+  V.sunLight.color.setRGB(...sun.diffuse); V.sunLight.intensity = k;
+  const [x, y, z] = sun.direction;
+  V.sunLight.position.set(-x, -y, -z); V.sunLight.target.position.set(0, 0, 0);
 }
 
 function buildTrack() {
@@ -1794,6 +1807,14 @@ function renderWorldTab() {
         el('button', { disabled: !V.waterDirty.size, onclick: async () => { const w = await call('level_water', LV.data.code, LV.data.mp); V.waterData = w; V.waterDirty.clear(); V.waterUndo = []; buildWater(); renderWorldTab(); }, title: 'Throw away every unsaved stroke' }, 'Discard all')),
       el('p', { class: 'hint' }, 'Only the water surface is painted: the level still needs a low bed under new water for boats. A height moves its whole area.')));
   }
+  if (!V.everything) box.append(section('Sun on the scenery',
+    el('p', { class: 'hint' }, 'The game draws the level’s scenery with light baked into it; only vehicles and props are lit by the sun as they move. This bakes the level’s sun (Level tab > Sun) into ' + (V.sel.size ? 'the selected surfaces' : 'all the scenery') + ': faces towards the sun get its light, the rest its ambient light. It replaces the shading that is there (the game’s own levels have theirs baked by their artists); Undo or Revert level takes it back. Bake it again after changing the sun.'),
+    el('button', { onclick: async () => {
+      const n = V.sel.size;
+      if (!confirm(`Light ${n ? n + ' selected surface' + (n === 1 ? '' : 's') : 'all the scenery of ' + LV.data.code} by the level's sun?\n\nIt replaces the shading baked into ${n ? 'them' : 'the level'} (Undo takes it back).`)) return;
+      await worldEdit('sun_light', n ? { ids: [...V.sel.keys()] } : {}, true);
+      toast('Scenery lit by the sun' + (n ? ` (${n} surfaces)` : ''));
+    } }, V.sel.size ? 'Light selected by the sun' : 'Light scenery by the sun')));
   if (!V.everything) box.append(section('Resize level',
     resizeControls('Makes the whole level bigger or smaller (2 = twice the size) about the start position: road, collision, water, props, every object and the AI driving lines, so spawns stay in their places. Same as Click picks: All, Ctrl+A, Scale everything.')));
   box.append(section('Blender',
@@ -1813,7 +1834,7 @@ function renderWorldTab() {
 }
 
 /* New level from a model: the slot's road and scenery replaced by an .obj */
-const NL = { up: 'y', scale: 1, auto_collision: true, step_slopes: false, step_height: 1.5, blend: '', max_tex: 256,
+const NL = { up: 'y', scale: 1, auto_collision: true, step_slopes: false, step_height: 1.5, blend: '', max_tex: 256, sun_light: true,
              remove_props: true, remove_water: true, clear_objects: true, collision_obj: '', keep_objects: false };
 function newLevelSection() {
   const chk = (k, label, title) => {
@@ -1832,6 +1853,7 @@ function newLevelSection() {
       seg([['y', 'Y up (Blender default)'], ['z', 'Z up']], NL.up, v => { NL.up = v; renderWorldTab(); })),
     el('div', { class: 'row gap', style: 'margin-top:6px' }, el('span', { class: 'small dim' }, 'Scale'), sc,
       el('span', { class: 'small dim' }, 'game units per model unit (the player car is about 5 long)')),
+    chk('sun_light', 'Light it by the level’s sun', 'The game draws the scenery with colours stored in it (only vehicles and props are lit as they move): faces towards the sun get the sun’s light, the rest its ambient light (Level tab > Sun). Off: an even soft light.'),
     chk('auto_collision', 'Auto collision', 'Every face is solid; the surface type (road, grass, dirt, metal...) is guessed from the material and texture names. Materials named *nocol* or *invisible* are not solid.'),
     el('div', { style: 'display:flex;align-items:center;gap:6px;margin-left:22px;white-space:nowrap' },
       chk('step_slopes', 'Auto slopes on steps up to',
