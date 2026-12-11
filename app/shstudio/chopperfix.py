@@ -58,8 +58,17 @@ REMOVE_PATH, ADD_PATH, SET_TEX_PATH = 0x27f328, 0x27f478, 0x2b6c80
 LOAD_ANIM, MALLOC, ANIM_NODE = 0x25b878, 0x2833b0, 0x259a78
 BUILD_XFORMS, SET_JOINT_ANIM = 0x259ff8, 0x25a430
 HELI_ANIM_NAME = 'attack_helicopter.vkanim'
+# the drive-through sound (the 2-player levels' objectiveComplete: asUtilCreateFx(wave, 0x40, 0, 0x10,
+# at the player, 1.0, 1.0, 100.0, 0.2) right after the refill; the wave is loaded by those levels'
+# constructors - EN2 0x1230f4 - from AUDIO.MPK sfx/, so any level can load it)
+AUDIO_INSTANCE, LOAD_WAVE, CREATE_FX = 0x1039d8, 0x103fe0, 0x206cc0
+TURBO_WAVE = 0x3c0918                                 # 'FX_AMB_Invisible2.vag' in .rodata
+# in 2-player these levels' own objectiveComplete refill + play the sound for ANY objective, from
+# their own triggers: INIT adds none there (a second trigger would play it twice). The class is told
+# by level+0x13a3c, which each level class' constructor sets to its own data.
+OWN_TURBO_CLASSES = (0x4450f8, 0x3cd068, 0x3ccf98, 0x3db578, 0x3c0ba8)   # PG1, FR1, FR2, GE2, EN2
 TYPES = ('IES_chopper_turb', 'IES_chopper_gate')
-DEBUG = False                                         # tests only: count turbo triggers (CAVE + 0x880)
+DEBUG = False                                         # tests only: count turbo triggers (CAVE + 0x880), sounds (+0x888)
 
 
 def _vcall(a, obj, off):
@@ -84,6 +93,21 @@ def _code():
     a.ori('v1', 'v1', 0x2884)
     a.jal(READ_NPC)
     a.subu('s3', 'a2', 'v1')                          # s3 = the level
+    a.li('v0', 'wave')
+    a.sw('zero', 0, 'v0')                             # no sound loaded for this level yet
+    a.li('v0', GGAME)                                 # 2-player in a level that does it itself: skip
+    a.lw('v0', 0, 'v0')
+    a.lw('v0', 0x10, 'v0')
+    a.andi('v0', 'v0', 0xf00)
+    a.beq('v0', 'zero', 't_own')
+    a.lui('v0', 1)
+    a.addu('v0', 's3', 'v0')
+    a.lw('v1', 0x3a3c, 'v0')
+    for c in OWN_TURBO_CLASSES:
+        a.li('v0', c)
+        a.beq('v1', 'v0', 'coll')
+        a.nop()
+    a.label('t_own')
     a.li('a0', TURBO_MODEL)
     a.jal(FIND_TARGET)
     a.nop()
@@ -104,6 +128,19 @@ def _code():
     a.lw('v1', 0x28, 's0')
     a.bne('v1', 's2', 't_next')
     a.nop()
+    a.li('v0', 'wave')                                # the first turbo chopper: load the sound
+    a.lw('v0', 0, 'v0')
+    a.bne('v0', 'zero', 't_line')
+    a.nop()
+    a.jal(AUDIO_INSTANCE)
+    a.nop()
+    a.move('a0', 'v0')
+    a.li('a1', TURBO_WAVE)
+    a.jal(LOAD_WAVE)
+    a.nop()
+    a.li('v1', 'wave')
+    a.sw('v0', 0, 'v1')
+    a.label('t_line')
     for side, store in ((3.5, 0x60), (-3.5, 0x70)):  # the line's two ends, as the levels do
         a.jal(MAKE_IDENT)
         a.move('a0', 'sp')
@@ -303,9 +340,17 @@ def _code():
     a.addiu('sp', 'sp', 0x30)
 
     # ---- OC: ShLevel::objectiveComplete(a0 level, a1 id, a2 player number), first test
+    # (its prologue has run up to 0x1575f8; s0 is not saved yet: only a0-a2 are live)
     a.label('oc')
     a.addiu('v0', 'zero', TURBO_ID)
     a.bne('a1', 'v0', 'oc_back')
+    a.nop()
+    a.addiu('sp', 'sp', -0x50)
+    a.sd('ra', 0x40, 'sp')
+    a.sd('a0', 0x30, 'sp')
+    a.sd('a1', 0x28, 'sp')
+    a.sd('a2', 0x20, 'sp')
+    a.sd('s0', 0x18, 'sp')
     a.sll('v0', 'a2', 2)
     if DEBUG:                                         # tests: count the turbo triggers at CAVE + 0x880
         a.li('v1', CAVE + 0x880)
@@ -316,18 +361,55 @@ def _code():
     a.addu('v0', 'v0', 'a0')
     a.lui('v1', 1)
     a.addu('v0', 'v0', 'v1')
-    a.lw('v0', 0x2304, 'v0')                          # the player
-    a.beq('v0', 'zero', 'oc_back')
+    a.lw('s0', 0x2304, 'v0')                          # the player
+    a.beq('s0', 'zero', 'oc_out')
     a.nop()
-    a.lw('v1', 0xd04, 'v0')
-    a.bne('v1', 'zero', 'oc_back')
+    a.lw('v1', 0xd04, 's0')
+    a.bne('v1', 'zero', 'oc_out')
     a.nop()
     a.lif('f0', 1.5)
-    a.swc1('f0', 0xc38, 'v0')                         # full turbo
+    a.swc1('f0', 0xc38, 's0')                         # full turbo
+    a.li('v0', 'wave')
+    a.lw('v0', 0, 'v0')
+    a.beq('v0', 'zero', 'oc_out')
+    a.nop()
+    a.lw('v0', 0xc8, 's0')                            # where the player is (as the 2-player levels do)
+    a.lh('a1', 0x80, 'v0')
+    a.lw('v0', 0x84, 'v0')
+    a.move('a0', 'sp')
+    a.jalr('v0')
+    a.addu('a1', 's0', 'a1')
+    a.li('v0', 'wave')
+    a.lw('a0', 0, 'v0')
+    a.lif('f12', 1.0)
+    a.mov_s('f13', 'f12')
+    a.addiu('a1', 'zero', 0x40)
+    a.lif('f14', 100.0)
+    a.lui('at', 0x3e4c)                               # 0.2, as the levels write it
+    a.ori('at', 'at', 0xcccd)
+    a.mtc1('at', 'f15')
+    a.move('a2', 'zero')
+    a.addiu('a3', 'zero', 0x10)
+    a.jal(CREATE_FX)
+    a.move('t0', 'sp')
+    if DEBUG:                                         # tests: sounds played at CAVE + 0x888
+        a.li('v1', CAVE + 0x888)
+        a.lw('t0', 0, 'v1')
+        a.addiu('t0', 't0', 1)
+        a.sw('t0', 0, 'v1')
+    a.label('oc_out')
+    a.ld('ra', 0x40, 'sp')
+    a.ld('a0', 0x30, 'sp')
+    a.ld('a1', 0x28, 'sp')
+    a.ld('a2', 0x20, 'sp')
+    a.ld('s0', 0x18, 'sp')
+    a.addiu('sp', 'sp', 0x50)
     a.label('oc_back')
     a.addiu('v0', 'a1', -0x64)                        # the two instructions the jump replaced
     a.j(OC_BACK)
     a.sltiu('v0', 'v0', 0x1e)
+    a.label('wave')                                   # the sound's handle (this level's)
+    a.word(0)
     code = a.assemble()
     assert len(code) <= CAVE_SIZE, len(code)
     return code, dict(a.labels)

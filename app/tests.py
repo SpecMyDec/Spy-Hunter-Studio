@@ -657,6 +657,9 @@ def main():
         _cc, _cl = _cf._code()
         assert len(_cc) <= _cf.CAVE_SIZE and struct.unpack_from('<I', _pe, _cf.INIT_SITE - 0xFF000)[0] == (2 << 26) | (_cl['init'] >> 2)
         assert struct.unpack_from('<2I', _pe, _cf.OC_SITE - 0xFF000) == ((2 << 26) | (_cl['oc'] >> 2), 0)
+        # the drive-through sound: the wave name is where INIT loads it from, OC plays it
+        assert _oe[_cf.TURBO_WAVE - 0xFF000:][:22] == b'FX_AMB_Invisible2.vag\0'
+        assert (3 << 26) | (_cf.CREATE_FX >> 2) in struct.unpack_from(f'<{len(_cc) // 4}I', _cc)
         assert _cf.needed(['Target 3 {\n  Type IES_chopper_turb\n']) and not _cf.needed(['Target 3 {\n  Type Yellow_Bouy\n'])
         _ldg = api.level_load('PAN2')
         api.level_save('PAN2', False, _ldg['blocks'] + [{'kind': 'Target', 'index': -1, 'fields': [['Type', 'IES_chopper_gate'],

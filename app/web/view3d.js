@@ -56,6 +56,9 @@ function init() {
   V.controls.dampingFactor = 0.15;
   V.controls.screenSpacePanning = false;
   V.controls.maxPolarAngle = Math.PI * 0.98;
+  applyLookButton(V.controls);
+  window.addEventListener('lookbuttonchange', () => { applyLookButton(V.controls); helpText(); });
+  helpText();
   V.scene.add(V.world, V.track, V.markers, V.props, V.waterG, V.gizmoTarget);
   V.gizmo = new TransformControls(V.camera, r.domElement);
   V.gizmo.setSize(0.9);
@@ -210,6 +213,29 @@ function loop() {
   if (V.sky) V.sky.position.copy(V.camera.position);
   if (V.pickMode === 'ai') V.ai.scaleHandles();
   V.renderer.render(V.scene, V.camera);
+}
+
+/* which mouse button turns the camera (orbit / look around); the other one moves it. Kept in
+   localStorage and shared with the Models & Animations viewer (lookbuttonchange event). */
+const LOOK_BTN_KEY = 'satcom.lookButton';
+function lookButton() {
+  try { return localStorage.getItem(LOOK_BTN_KEY) === 'right' ? 'right' : 'left'; } catch (e) { return 'left'; }
+}
+function applyLookButton(c) {
+  const right = lookButton() === 'right';
+  c.mouseButtons = { LEFT: right ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY,
+                     RIGHT: right ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN };
+}
+function setLookButton(b) {
+  try { localStorage.setItem(LOOK_BTN_KEY, b); } catch (e) { /* no storage: this run only */ }
+  window.dispatchEvent(new Event('lookbuttonchange'));
+  renderWorldTab();
+}
+function helpText() {
+  const h = document.getElementById('help3d'); if (!h) return;
+  const first = h.firstChild;
+  if (!first || first.nodeType !== 3) return;
+  first.textContent = lookButton() === 'right' ? 'Right-drag turn · left-drag move · wheel zoom · ' : 'Left-drag turn · right-drag move · wheel zoom · ';
 }
 
 const LOOK_D = 1;          // look-around mode: the orbit point sits this far ahead of the camera
@@ -1664,7 +1690,10 @@ function renderWorldTab() {
       check('Water', V.show.water, v => { V.show.water = v; V.waterG.visible = v || V.pickMode === 'water'; }),
       check('Collision view', V.show.coll, v => { V.show.coll = v; V.world.children.forEach(m => m.material = v ? m.userData.cmat : m.userData.mat); renderWorldTab(); }, 'Colour surfaces by how they collide'),
       check('Track line', V.show.track, v => { V.show.track = v; V.track.visible = v; }),
-      check('Look around (L): the camera turns on the spot', !!V.look, v => setLook(v), 'Dragging turns the camera where it stands instead of circling a point; the wheel moves forward and back'))));
+      check('Look around (L): the camera turns on the spot', !!V.look, v => setLook(v), 'Dragging turns the camera where it stands instead of circling a point; the wheel moves forward and back')),
+    el('div', { class: 'row', title: 'The other button drags the camera along (pan). Also used in Models & Animations.' },
+      el('span', { class: 'dim' }, 'Turn the camera with '),
+      seg([['left', 'Left drag'], ['right', 'Right drag']], lookButton(), setLookButton))));
   if (V.show.coll) {
     const leg = el('div', { class: 'legend' });
     for (const [k, v] of Object.entries(V.data.surfaces)) {

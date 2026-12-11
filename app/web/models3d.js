@@ -24,6 +24,14 @@ function initViewer() {
   M.camera.up.set(0, 0, 1);
   M.controls = new OrbitControls(M.camera, r.domElement);
   M.controls.enableDamping = true;
+  const lookBtn = () => {      // the 3D view's 'Turn the camera with' choice (view3d.js)
+    let right = false;
+    try { right = localStorage.getItem('satcom.lookButton') === 'right'; } catch (e) { /* no storage */ }
+    M.controls.mouseButtons = { LEFT: right ? THREE.MOUSE.PAN : THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY,
+                                RIGHT: right ? THREE.MOUSE.ROTATE : THREE.MOUSE.PAN };
+  };
+  lookBtn();
+  window.addEventListener('lookbuttonchange', lookBtn);
   M.scene.add(new THREE.HemisphereLight(0xffffff, 0x404850, 1.6));
   const sun = new THREE.DirectionalLight(0xffffff, 1.6); sun.position.set(3, -4, 6); M.scene.add(sun);
   M.grid = new THREE.GridHelper(20, 20, 0x556070, 0x3a4048); M.grid.rotation.x = Math.PI / 2; M.scene.add(M.grid);
