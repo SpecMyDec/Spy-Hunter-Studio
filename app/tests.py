@@ -5,6 +5,9 @@ import os
 import struct
 import sys
 import tempfile
+import json
+import math
+import shutil
 
 import numpy as np
 
@@ -660,6 +663,41 @@ def main():
         # the drive-through sound: the wave name is where INIT loads it from, OC plays it
         assert _oe[_cf.TURBO_WAVE - 0xFF000:][:22] == b'FX_AMB_Invisible2.vag\0'
         assert (3 << 26) | (_cf.CREATE_FX >> 2) in struct.unpack_from(f'<{len(_cc) // 4}I', _cc)
+        # stealth gates: the ShLevel::update hook, a time table matched by position
+        assert struct.unpack_from('<2I', _pe, _cf.UPD_SITE - 0xFF000) == ((2 << 26) | (_cl['upd'] >> 2), 0)
+        _cc2, _cl2 = _cf._code(_cf.stealth_table([(1.0, 2.0, 30), (0, 0, 'x'), (5, 5, 0.1)]))
+        assert struct.unpack_from('<I3f', _cc2, _cl2['tbl_n'] - _cf.CAVE) == (1, 1.0, 2.0, 30.0)
+        assert _cf.CAVE + len(_cc2) <= _cf.DEBUG_AT
+        # the pre-mission camera: every level's flyover reads as shots and writes back moving
+        # the same way; edited shots come back as written
+        from shstudio import introcam as _ic
+        _aid = api._p.read(api._p.level_files('GE1', False)['ai'], original=True)
+        _sh = _ic.read(_aid)['shots']
+        _e0, _k0, _ = _ic.read_blocks(_aid)
+        _e1, _k1, _ = _ic.read_blocks(_ic.write(_aid, _sh))
+        for _t in (0.5, 3.0, 6.0, 10.0, 16.5):
+            assert np.linalg.norm(_ic.line_pos(_e0['line'], _ic.dist_at(_e0, _t)) - _ic.line_pos(_e1['line'], _ic.dist_at(_e1, _t))) < 5, _t
+        _new = [{'duration': 3, 'eye': [[0, 0, 50], [10, 0, 50]], 'look': [[0, 100, 0], [0, 100, 0]]},
+                {'duration': 2, 'eye': [[50, 50, 60], [60, 60, 60], [70, 50, 60]], 'look': [[0, 0, 0], [5, 5, 0]]}]
+        _rr = _ic.read(_ic.write(_aid, _new))
+        assert [round(s['duration'], 2) for s in _rr['shots']] == [3.0, 2.0] and abs(_rr['length'] - (1 / 30 + 5.0002)) < 1e-3
+        assert np.allclose(_rr['shots'][1]['eye'][0], [50, 50, 60], atol=0.01) and np.allclose(_rr['shots'][0]['eye'][-1], [10, 0, 50], atol=0.01)
+        try:
+            _ic.write(_aid, [{'duration': 3, 'eye': [[0, 0, 0]], 'look': [[0, 0, 0]]}])
+            raise AssertionError('a camera on its own target was accepted')
+        except ValueError:
+            pass
+        # Export to Unity: meshes, scene description and the builder script are written
+        from shstudio import unityexport as _ue
+        _uo = tempfile.mkdtemp()
+        _ur = _ue.export(api, 'GE1', False, _uo, 'HDRP')
+        _uj = json.load(open(os.path.join(_uo, 'Satcom', 'Levels', 'GE1', 'GE1.satcom.json'), encoding='utf-8'))
+        assert _ur['counts']['surfaces'] > 10 and _uj['pipeline'] == 'HDRP' and any(o['tag'] == 'StartPos' for o in _uj['objects'])
+        assert os.path.isfile(os.path.join(_uo, 'Satcom', 'Editor', 'SatcomSceneBuilder.cs'))
+        assert all(isinstance(v, (int, float)) for ln in _uj['ai_lines'] for v in ln['points'])
+        _q = _ue.unity_rot(_ue.hpr_matrix([90, 0, 0]))        # heading 90 = a quarter turn about Unity's -Y
+        assert np.allclose(_q, [0, -math.sqrt(0.5), 0, math.sqrt(0.5)], atol=1e-5), _q
+        shutil.rmtree(_uo, ignore_errors=True)
         assert _cf.needed(['Target 3 {\n  Type IES_chopper_turb\n']) and not _cf.needed(['Target 3 {\n  Type Yellow_Bouy\n'])
         _ldg = api.level_load('PAN2')
         api.level_save('PAN2', False, _ldg['blocks'] + [{'kind': 'Target', 'index': -1, 'fields': [['Type', 'IES_chopper_gate'],

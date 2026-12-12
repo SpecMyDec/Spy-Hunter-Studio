@@ -3,6 +3,7 @@ import base64
 import io
 import http.server
 import os
+import sys
 import re
 import threading
 import urllib.parse
@@ -36,9 +37,9 @@ class _AudioServer:
 
             def do_GET(self):
                 u = urllib.parse.urlparse(self.path)
-                mv = re.fullmatch(r'/movie/([A-Za-z0-9_]+)\.mp4', u.path)
+                mv = re.fullmatch(r'/movie/([A-Za-z0-9_]+)\.(mp4|webm)', u.path)
                 if mv and outer.movie_provider:
-                    return self._file(outer.movie_provider(mv.group(1)), 'video/mp4')
+                    return self._file(outer.movie_provider(mv.group(1), mv.group(2) == 'webm'), 'video/' + mv.group(2))
                 m = re.fullmatch(r'/sound/(\d+)\.wav', u.path)
                 if not m:
                     self.send_error(404)
@@ -701,9 +702,13 @@ class MediaMixin:
             return r
         return pss.info(d)
 
-    def _movie_mp4(self, name, out=None):
-        """The movie (as it is now) converted to MP4 for viewing: cached by its size and
-        time; `out` = also/instead write it there."""
+    # the preview's format: Linux's Qt WebEngine has no H.264/AAC (Qt ships without the
+    # proprietary codecs), so there the page gets WebM (VP8 + Opus); Windows' WebView2 plays MP4
+    PREVIEW_WEBM = sys.platform != 'win32'
+
+    def _movie_mp4(self, name, out=None, webm=False):
+        """The movie (as it is now) converted to MP4 (or WebM for the Linux preview) for
+        viewing: cached by its size and time; `out` = also/instead write it there."""
         import subprocess
         import tempfile
         from . import pss
@@ -712,7 +717,7 @@ class MediaMixin:
         stamp = f'{os.path.getsize(mp)}_{int(os.path.getmtime(mp))}' if os.path.isfile(mp) else 'orig'
         cache = os.path.join(tempfile.gettempdir(), 'shs_movies')
         os.makedirs(cache, exist_ok=True)
-        dst = out or os.path.join(cache, f'{name}_{stamp}.mp4')
+        dst = out or os.path.join(cache, f'{name}_{stamp}.{"webm" if webm else "mp4"}')
         if out is None and os.path.isfile(dst):
             return dst
         d = self._p.read(path)
@@ -731,8 +736,13 @@ class MediaMixin:
             if is_ipu:                                   # the reader assumes 25 frames a second
                 cmd += ['-vf', f'setpts=N/{self.IPU_FPS}/TB', '-r', str(self.IPU_FPS)]
             if pcm:
-                cmd += ['-f', 's16le', '-ar', str(rate), '-ac', '2', '-i', raw, '-map', '0:v', '-map', '1:a', '-c:a', 'aac', '-b:a', '192k']
-            cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-shortest', dst]
+                cmd += ['-f', 's16le', '-ar', str(rate), '-ac', '2', '-i', raw, '-map', '0:v', '-map', '1:a']
+                cmd += ['-c:a', 'libopus', '-b:a', '160k'] if webm else ['-c:a', 'aac', '-b:a', '192k']
+            if webm:
+                cmd += ['-c:v', 'libvpx', '-deadline', 'realtime', '-cpu-used', '8', '-b:v', '5M', '-crf', '8',
+                        '-pix_fmt', 'yuv420p', '-shortest', dst]
+            else:
+                cmd += ['-c:v', 'libx264', '-preset', 'veryfast', '-crf', '20', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', '-shortest', dst]
             r = subprocess.run(cmd, capture_output=True, text=True, creationflags=0x08000000 if os.name == 'nt' else 0)
             if r.returncode:
                 raise ValueError('ffmpeg: ' + (r.stderr.strip().splitlines() or ['failed'])[-1])
@@ -744,13 +754,14 @@ class MediaMixin:
     def movie_preview(self, name):
         """Prepare the MP4 preview; -> the URL the page plays."""
         try:
-            self._movie_mp4(name)
+            self._movie_mp4(name, webm=self.PREVIEW_WEBM)
         except Exception as ex:     # noqa: BLE001
             return {'error': str(ex)}
         srv = self._audio_server()
         if srv.movie_provider is None:
-            srv.movie_provider = lambda n: self._movie_mp4(n)
-        return {'url': f'http://127.0.0.1:{srv.port}/movie/{name}.mp4?t={os.urandom(3).hex()}'}
+            srv.movie_provider = lambda n, webm=False: self._movie_mp4(n, webm=webm)
+        ext = 'webm' if self.PREVIEW_WEBM else 'mp4'
+        return {'url': f'http://127.0.0.1:{srv.port}/movie/{name}.{ext}?t={os.urandom(3).hex()}'}
 
     def movie_export(self, name):
         import webview

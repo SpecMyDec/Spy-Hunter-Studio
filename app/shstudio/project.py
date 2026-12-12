@@ -254,6 +254,25 @@ class Project:
             out += [f'{code}/{n}' for n in self.custom_file_names(code) if n.endswith('.PCK')]
         return sorted(out)
 
+    def stealth_table(self):
+        """The stealth times set for gate choppers (settings 'stealth_times', keyed
+        'CODE|mp|Target number') as (x, y, seconds) of each gate, for chopperfix."""
+        from . import objtxt
+        out = []
+        for key, sec in (self.settings.get('stealth_times') or {}).items():
+            try:
+                code, mp, idx = key.split('|')
+                text = self.read_text(self.level_files(code, mp == '1')['objects'])
+            except (ValueError, KeyError, OSError, FileNotFoundError):
+                continue
+            for b in objtxt.parse(text).blocks:
+                if b.kind == 'Target' and str(b.index) == idx and b.get('Type') == 'IES_chopper_gate':
+                    p = b.xyz('XYZ')
+                    if p:
+                        out.append((p[0], p[1], sec))
+                    break
+        return out
+
     def build(self, progress=None):
         repl = {}
         customs = self.custom_codes()
@@ -376,12 +395,14 @@ class Project:
                     texts.append(self.read_text(f))
                 except (OSError, FileNotFoundError):
                     pass
-        if chopperfix.needed(texts):
+        st_table = self.stealth_table()
+        if chopperfix.needed(texts) or st_table:
             orig = self.read('SLUS_200.56', original=True)
             elf = repl.get('SLUS_200.56') or self.read('SLUS_200.56')
-            repl['SLUS_200.56'] = chopperfix.patch(elf, orig)
+            repl['SLUS_200.56'] = chopperfix.patch(elf, orig, st_table)
             if progress:
-                progress('IES choppers: turbo gate and no collision in every level')
+                progress('IES choppers: turbo and stealth gates, no collision, in every level'
+                         + (f' ({len(st_table)} stealth time(s) set)' if st_table else ''))
         am = self.audio_mods()
         if am:
             from . import audio

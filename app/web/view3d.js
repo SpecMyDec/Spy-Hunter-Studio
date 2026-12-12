@@ -208,7 +208,8 @@ function loop() {
   const dt = Math.min(0.1, V.clock.getDelta());
   fly(dt);
   if (V.dirtyMarkers) { V.dirtyMarkers = false; buildMarkers(); }
-  if (V.look) lookTarget();
+  if (V.introPlay) introStep();
+  else if (V.look) lookTarget();
   V.controls.update();
   if (V.sky) V.sky.position.copy(V.camera.position);
   if (V.pickMode === 'ai') V.ai.scaleHandles();
@@ -1656,6 +1657,156 @@ function frameSelection() {
   if (p) focusOn(new THREE.Vector3(p[0], p[1], p[2] || 0), 60);
 }
 
+/* ---------------------------------------------------------------- pre-mission camera
+   (introcam.py): shots, each moving the camera along its 'eye' points and its aim along its
+   'look' points at an even speed; cuts between shots. */
+V.intro = null; V.introG = null; V.introPlay = null; V.introSel = 0;
+function introPolyAt(pts, f) {
+  const P = pts.map(p => new THREE.Vector3(p[0], p[1], p[2]));
+  if (P.length === 1) return P[0];
+  const L = [0];
+  for (let i = 1; i < P.length; i++) L.push(L[i - 1] + P[i].distanceTo(P[i - 1]));
+  const s = Math.min(Math.max(f, 0), 1) * L[L.length - 1];
+  for (let i = 1; i < P.length; i++) {
+    if (s <= L[i] || i === P.length - 1) {
+      const seg = L[i] - L[i - 1];
+      return P[i - 1].clone().lerp(P[i], seg > 1e-9 ? (s - L[i - 1]) / seg : 1);
+    }
+  }
+  return P[P.length - 1];
+}
+async function introLoad(force) {
+  const key = `${LV.data.code}:${LV.data.mp}`;
+  if (V.intro && V.intro.key === key && !force) return;
+  const r = await call('intro_get', LV.data.code, LV.data.mp);
+  V.intro = { key, shots: r.shots || [], none: !!r.none, max: r.max_shots || 15, modded: !!r.modded, dirty: false };
+  V.introSel = 0;
+  introDraw(); renderWorldTab();
+}
+function introDraw() {
+  if (V.introG) { disposeGroup(V.introG); V.scene.remove(V.introG); V.introG = null; }
+  if (!V.intro || !V.intro.show) return;
+  V.introG = new THREE.Group();
+  V.intro.shots.forEach((sh, i) => {
+    const on = i === V.introSel;
+    for (const [pts, col] of [[sh.eye, on ? 0xffa030 : 0xb07030], [sh.look, on ? 0x40e0ff : 0x3090a0]]) {
+      const g = new THREE.BufferGeometry().setFromPoints(pts.map(p => new THREE.Vector3(p[0], p[1], p[2])));
+      const l = new THREE.Line(g, new THREE.LineBasicMaterial({ color: col, depthTest: false, transparent: true }));
+      l.renderOrder = 3; V.introG.add(l);
+      const dot = new THREE.Mesh(new THREE.SphereGeometry(on ? 2.2 : 1.4, 10, 8), new THREE.MeshBasicMaterial({ color: col, depthTest: false }));
+      dot.position.set(...pts[0]); dot.renderOrder = 3; V.introG.add(dot);
+    }
+    const a = new THREE.Vector3(...sh.eye[0]), b = new THREE.Vector3(...sh.look[0]);
+    const g = new THREE.BufferGeometry().setFromPoints([a, b]);
+    const aim = new THREE.Line(g, new THREE.LineDashedMaterial({ color: on ? 0xffffff : 0x8090a0, dashSize: 3, gapSize: 2, depthTest: false, transparent: true }));
+    aim.computeLineDistances(); aim.renderOrder = 3; V.introG.add(aim);
+  });
+  V.scene.add(V.introG);
+}
+function introView(sh, f) {
+  if (V.look) { V.look = false; V.controls.minDistance = 0; }
+  V.camera.position.copy(introPolyAt(sh.eye, f));
+  V.controls.target.copy(introPolyAt(sh.look, f));
+  V.camera.lookAt(V.controls.target); V.controls.update();
+}
+function introFromView() {
+  const eye = V.camera.position.clone();
+  const d = new THREE.Vector3(); V.camera.getWorldDirection(d);
+  let tgt = V.controls.target.clone();
+  if (tgt.distanceTo(eye) < 20) tgt = eye.clone().addScaledVector(d, 60);   // look-around keeps its point 1 unit ahead
+  const r = v => [+v.x.toFixed(3), +v.y.toFixed(3), +v.z.toFixed(3)];
+  return [r(eye), r(tgt)];
+}
+function introPlayStart(from, only) {
+  if (!V.intro || !V.intro.shots.length) return;
+  if (V.look) { V.look = false; V.controls.minDistance = 0; }
+  V.controls.enableDamping = false;
+  V.introPlay = { t0: performance.now(), shot: from, only };
+  renderWorldTab();
+}
+function introStop() {
+  V.introPlay = null; V.controls.enableDamping = true; renderWorldTab();
+}
+function introStep() {
+  const P = V.introPlay, shots = V.intro.shots;
+  let t = (performance.now() - P.t0) / 1000;
+  let i = P.shot;
+  while (i < shots.length && t > +shots[i].duration) { t -= +shots[i].duration; i++; if (P.only) break; }
+  if (i >= shots.length || (P.only && i !== P.shot)) { introStop(); return; }
+  const sh = shots[i], f = t / Math.max(0.01, +sh.duration);
+  V.camera.position.copy(introPolyAt(sh.eye, f));
+  V.controls.target.copy(introPolyAt(sh.look, f));
+  if (V.introSel !== i) { V.introSel = i; introDraw(); }
+}
+function introEdit(fn) {
+  fn(V.intro.shots); V.intro.dirty = true; introDraw(); renderWorldTab();
+}
+function introSection() {
+  const box = section('Pre-mission camera');
+  if (!V.intro || V.intro.key !== `${LV.data.code}:${LV.data.mp}`) {
+    if (V.introPlay) introStop();
+    if (V.introG) { V.intro = null; introDraw(); }      // another level: its paths go
+    box.append(el('button', { onclick: () => introLoad(true) }, 'Edit the pre-mission camera…'),
+      el('p', { class: 'hint' }, 'The flyover shown before the level starts: its shots, where the camera goes in each (track), what it looks at (target) and how long each lasts.'));
+    return box;
+  }
+  const I = V.intro;
+  if (I.none) { box.append(el('p', { class: 'dim' }, 'This level has no pre-mission camera.')); return box; }
+  const total = I.shots.reduce((a, s) => a + (+s.duration || 0), 0);
+  box.append(el('div', { class: 'row gap' },
+    check('Show the camera paths', !!I.show, v => { I.show = v; introDraw(); }, 'Orange: where the camera goes. Blue: what it looks at. The dashed line shows the aim at the start of each shot.'),
+    el('span', { class: 'dim' }, `${I.shots.length} shot${I.shots.length === 1 ? '' : 's'}, ${total.toFixed(1)} s`)));
+  box.append(el('div', { class: 'row gap' },
+    V.introPlay ? el('button', { onclick: introStop }, 'Stop') : el('button', { class: 'primary', onclick: () => introPlayStart(0, false) }, 'Play flyover'),
+    el('button', { disabled: I.shots.length >= I.max, title: `Up to ${I.max} shots`, onclick: () => introEdit(S => {
+      const [e, k] = introFromView();
+      S.splice(V.introSel + 1, 0, { duration: 4, eye: [e, e], look: [k, k] });
+      V.introSel = Math.min(V.introSel + 1, S.length - 1);
+    }) }, 'Add shot from view')));
+  I.shots.forEach((sh, i) => {
+    const on = i === V.introSel;
+    const dur = el('input', { type: 'number', min: '0.1', max: '600', step: '0.5', value: (+sh.duration).toFixed(2), style: 'width:5.5em' });
+    dur.onchange = () => introEdit(() => { sh.duration = Math.min(600, Math.max(0.1, +dur.value || 4)); });
+    const row = el('div', { class: 'introshot' + (on ? ' on' : ''), style: `border:1px solid ${on ? 'var(--accent, #6af)' : 'transparent'};border-radius:6px;padding:4px 6px;margin:4px 0` },
+      el('div', { class: 'row gap', onclick: () => { if (V.introSel !== i) { V.introSel = i; introDraw(); renderWorldTab(); } } },
+        el('b', {}, `Shot ${i + 1}`), dur, el('span', { class: 'dim' }, 's'),
+        el('button', { title: 'Play this shot', onclick: () => introPlayStart(i, true) }, '▶'),
+        el('button', { title: 'Earlier', disabled: i === 0, onclick: () => introEdit(S => { S.splice(i - 1, 0, S.splice(i, 1)[0]); V.introSel = i - 1; }) }, '↑'),
+        el('button', { title: 'Later', disabled: i === I.shots.length - 1, onclick: () => introEdit(S => { S.splice(i + 1, 0, S.splice(i, 1)[0]); V.introSel = i + 1; }) }, '↓'),
+        el('button', { title: 'Delete this shot', disabled: I.shots.length < 2, onclick: () => introEdit(S => { S.splice(i, 1); V.introSel = Math.min(i, S.length - 1); }) }, '✕')),
+      on ? el('div', { class: 'row gap' },
+        el('button', { onclick: () => introView(sh, 0) }, 'Go to start'),
+        el('button', { onclick: () => introView(sh, 1) }, 'Go to end'),
+        el('button', { title: 'The camera starts where the 3D view is now, looking where it looks', onclick: () => introEdit(() => {
+          const [e, k] = introFromView(); sh.eye = [e, sh.eye[sh.eye.length - 1]]; sh.look = [k, sh.look[sh.look.length - 1]];
+        }) }, 'Start = view'),
+        el('button', { title: 'The camera ends where the 3D view is now, looking where it looks', onclick: () => introEdit(() => {
+          const [e, k] = introFromView(); sh.eye = [sh.eye[0], e]; sh.look = [sh.look[0], k];
+        }) }, 'End = view'),
+        el('button', { title: 'Adds a point the camera passes through before the end (the 3D view now)', onclick: () => introEdit(() => {
+          const [e, k] = introFromView(); sh.eye.splice(sh.eye.length - 1, 0, e); sh.look.splice(sh.look.length - 1, 0, k);
+        }) }, 'Pass through view')) : null);
+    box.append(row);
+  });
+  box.append(el('div', { class: 'row gap', style: 'margin-top:6px' },
+    el('button', { class: 'primary', disabled: !I.dirty, onclick: async () => {
+      const r = await call('intro_set', LV.data.code, LV.data.mp, I.shots);
+      if (r.error) { toast(r.error); return; }
+      I.dirty = false; I.modded = true; toast('Pre-mission camera saved'); if (window.refreshState) window.refreshState(); renderWorldTab();
+    } }, 'Save camera'),
+    el('button', { disabled: !I.dirty, onclick: () => introLoad(true) }, 'Discard changes'),
+    el('button', { disabled: !I.modded, onclick: async () => {
+      if (!confirm('Put the level\'s own pre-mission camera back?')) return;
+      const r = await call('intro_revert', LV.data.code, LV.data.mp);
+      if (r.error) { toast(r.error); return; }
+      await introLoad(true); toast('Pre-mission camera reverted');
+    } }, 'Revert to original')));
+  box.append(el('p', { class: 'hint' }, 'Pick a shot, move the 3D view where the camera should be (looking at what it should see), then Start = view / End = view: ' +
+    'the camera moves between them at an even speed while turning towards the target. Pass through view adds a point on the way (setting the start or end again makes the move straight). ' +
+    `Each shot cuts to the next. Up to ${I.max} shots. The game shows the mission's objectives over the first shots in order and ends the flyover with PRESS X; X skips it.`));
+  return box;
+}
+
 /* ---------------------------------------------------------------- World tab */
 function seg(options, value, onpick) {
   const s = el('div', { class: 'seg' });
@@ -1855,6 +2006,17 @@ function renderWorldTab() {
       el('button', { onclick: () => window.V3D.exportCollision() }, 'Export collision OBJ…'),
       el('button', { onclick: () => window.V3D.importCollision() }, 'Import collision OBJ…')),
     el('p', { class: 'hint' }, 'Collision mesh: one material per surface type (surf2_concrete_asphalt, surf6_grass, ...). Imported meshes are invisible and solid; the material name sets the surface (surfN_ prefix, or words like grass, dirt, metal). Materials named drive_through are left out. Keep it simple: a few thousand triangles.')));
+  box.append(introSection());
+  box.append(section('Unity',
+    el('div', { class: 'row gap' },
+      el('span', { class: 'dim' }, 'Render pipeline '),
+      seg([['URP', 'URP'], ['HDRP', 'HDRP']], V.unityPipe || 'URP', v => { V.unityPipe = v; renderWorldTab(); }),
+      el('button', { class: 'primary', onclick: () => window.V3D.exportUnity() }, 'Export to Unity…')),
+    el('p', { class: 'hint' }, 'Writes a "Satcom" folder: copy it into your Unity project\'s Assets and Unity builds the scene ' +
+      '(Levels/<level>/<level>.unity) by itself. Surfaces (with collision), props, every object with its model, prefabs, AI lines as ' +
+      'Splines (Unity adds its Splines package the first time), Waypoints as 10-high trigger boxes from LeftXYZ to RightXYZ, Sounds and ' +
+      'Voices as Audio Sources with the game\'s sound (Voices with a sphere trigger), Pfx as Particle Systems, StartPos tagged "StartPos", ' +
+      'and TrigXYZ / BreakOffTrigXYZ as 2 x 2 x 2 trigger boxes. Set the project up for the pipeline you pick first.')));
   box.append(newLevelSection());
   box.append(el('p', { class: 'dim small' }, `${V.data.path}: ${V.data.nmeshes} surfaces, ${V.data.nverts.toLocaleString()} vertices, ${V.data.materials.length} materials` + (V.data.modded ? ' · modded' : '')));
   const grow = (V.data.size - V.data.orig_size) / 1024;
@@ -2122,6 +2284,14 @@ window.V3D = {
     if (r.warning) setTimeout(() => toast(r.warning, true), 2500);
     refreshState();
     if (V.visible) await loadLevel(true);
+  },
+  exportUnity: async () => {
+    toast('Exporting to Unity…');
+    const r = await call('unity_export', LV.data.code, LV.data.mp, V.unityPipe || 'URP');
+    if (!r || r.cancelled) return;
+    if (r.error) { toast(r.error); return; }
+    const c = r.counts;
+    toast(`Unity export: ${c.surfaces} surfaces, ${c.props} props, ${c.objects} objects, ${c.ai_lines} AI lines, ${c.prefabs} prefabs, ${c.sounds} sounds -> ${r.saved}`);
   },
   exportObj: async () => { const r = await call('world_export_obj', LV.data.code, LV.data.mp); if (!r.cancelled) toast(`Exported ${r.meshes} surfaces to ${r.saved}`); },
   importObj: async () => {

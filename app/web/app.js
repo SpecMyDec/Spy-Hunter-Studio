@@ -1262,7 +1262,31 @@ function chopperHelp(b, type) {
         (paired ? ` Its Waypoint is ${o - 50}.` : ' It has no Waypoint yet.')),
     el('div', { class: 'row gap' },
       el('button', { onclick: over, title: 'Onto the nearest AI line, about 9 units up, facing the oncoming cars' }, 'Put it over the road'),
-      turbo || paired ? null : el('button', { class: 'primary', onclick: addGate, title: 'Gives it a free gate number and adds the Waypoint in front of it' }, 'Add its gate trigger')));
+      turbo || paired ? null : el('button', { class: 'primary', onclick: addGate, title: 'Gives it a free gate number and adds the Waypoint in front of it' }, 'Add its gate trigger')),
+    turbo ? null : stealthRow(b));
+}
+/* a gate chopper's stealth charge: how long the car stays invisible after driving through its
+   gate (settings 'stealth_times', built into the disc by chopperfix.py) */
+function stealthRow(b) {
+  const wrap = el('div', { style: 'margin-top:8px' });
+  if (b.index < 0) { wrap.append(el('p', { class: 'hint' }, 'Save the level to set this chopper\'s stealth time.')); return wrap; }
+  const key = `${LV.data.code}|${LV.data.mp ? 1 : 0}|${b.index}`;
+  call('stealth_get', LV.data.code, LV.data.mp).then(r => {
+    if (!r || r.error) return;
+    const own = r.level_default, cur = r.times[key];
+    const inp = el('input', { type: 'number', min: '0.5', max: '3600', step: '1', style: 'width:6em', value: cur ?? '', placeholder: String(own) });
+    const save = async v => {
+      const q = await call('stealth_set', key, v);
+      if (q && q.error) { toast(q.error, true); return; }
+      toast(v == null ? `Stealth time back to the level's ${own} s` : `Stealth charge: ${v} s (built into the disc)`);
+      if (window.refreshState) window.refreshState();
+    };
+    inp.onchange = () => { const v = parseFloat(inp.value); save(isFinite(v) && v > 0 ? Math.min(3600, Math.max(0.5, v)) : null); };
+    wrap.append(el('div', { class: 'row gap' }, el('span', {}, 'Stealth charge'), inp, el('span', { class: 'dim' }, 'seconds'),
+      el('button', { onclick: () => { inp.value = ''; save(null); } }, 'Default')),
+      el('p', { class: 'hint' }, `Driving through the gate under it plays the whoosh, the car fades out and enemies lose track of you for this long, with a "STEALTH CHARGE ENDS IN" countdown (every level and 2-player since Satcom 1.26). Empty: ${own} s (${r.native ? 'this level\'s own' : 'the default'}).`));
+  });
+  return wrap;
 }
 function nearestTrackZ(x, y) {
   let best = 1e18, z = 0;

@@ -2320,6 +2320,65 @@ class Api(MediaMixin, UpdateMixin):
         return pk
 
     @safe
+    def stealth_get(self, code, mp=False):
+        """Stealth times set for gate choppers ('CODE|mp|Target number': seconds) and the
+        level's own time for a gate without one."""
+        from . import chopperfix
+        native = None if mp else chopperfix.NATIVE_SECONDS.get(code)
+        return {'times': dict(self._p.settings.get('stealth_times') or {}),
+                'level_default': native or chopperfix.DEFAULT_SECONDS, 'native': bool(native)}
+
+    @safe
+    def stealth_set(self, key, seconds=None):
+        times = dict(self._p.settings.get('stealth_times') or {})
+        if seconds is None:
+            times.pop(key, None)
+        else:
+            times[str(key)] = round(min(3600.0, max(0.5, float(seconds))), 2)
+        self._p.set('stealth_times', times)
+        return {'ok': True, 'times': times}
+
+    @safe
+    def intro_get(self, code, mp=False):
+        """The pre-mission camera (introcam.py) as shots."""
+        from . import introcam
+        path = self._p.level_files(code, mp)['ai']
+        r = introcam.read(self._p.read(path))
+        if not r:
+            return {'shots': [], 'none': True}
+        r.update(max_shots=introcam.MAX_SHOTS, modded=self._p.is_modded(path), path=path)
+        return r
+
+    @safe
+    def intro_set(self, code, mp, shots):
+        from . import introcam
+        path = self._p.level_files(code, mp)['ai']
+        self._p.write(path, introcam.write(self._p.read(path), shots))
+        return dict(self.intro_get(code, mp), ok=True, modded_files=self._p.modded_files())
+
+    @safe
+    def intro_revert(self, code, mp):
+        """The level's own flyover back (the rest of the AI file stays as it is)."""
+        from . import introcam
+        path = self._p.level_files(code, mp)['ai']
+        cur, orig = self._p.read(path), self._p.read(path, original=True)
+        rc, ro = introcam.read_blocks(cur), introcam.read_blocks(orig)
+        if not rc or not ro:
+            return {'error': 'This level has no pre-mission camera'}
+        self._p.write(path, bytes(cur[:rc[0]['off']]) + bytes(orig[ro[0]['off']:ro[2]]) + bytes(cur[rc[2]:]))
+        return dict(self.intro_get(code, mp), ok=True, modded_files=self._p.modded_files())
+
+    @safe
+    def unity_export(self, code, mp, pipeline='URP'):
+        """Export to Unity (unityexport.py): a 'Satcom' folder in a chosen folder."""
+        import webview
+        from . import unityexport
+        r = self._file_dialog(webview.FileDialog.FOLDER)
+        if not r:
+            return {'cancelled': True}
+        return unityexport.export(self, code, bool(mp), r if isinstance(r, str) else r[0], pipeline)
+
+    @safe
     def world_export_obj(self, code, mp):
         import webview
         r = self._file_dialog(webview.FileDialog.FOLDER)
